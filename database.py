@@ -711,6 +711,79 @@ def search_similar_chunks(
     return results
 
 
+def search_chunks_lexical(
+    query_text: str,
+    section_id: int | None = None,
+    top_k: int = 12,
+    extra_keywords: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Embedding API kotasi doldugunda veya erisilemediginde 0 API kotasiyla yerel kelime aramasi yapar."""
+    combined_query = query_text or ""
+    if extra_keywords:
+        combined_query = combined_query + " " + " ".join(extra_keywords)
+    tokens = _extract_query_tokens(combined_query)
+    if not tokens:
+        return []
+
+    conn = get_connection()
+    if section_id is not None:
+        rows = conn.execute(
+            """
+            SELECT c.id AS chunk_id, c.content, c.page_label, c.section_id,
+                   d.filename,
+                   s.name_tr AS section_name_tr, s.name_nl AS section_name_nl, s.name_fr AS section_name_fr
+            FROM chunks c
+            JOIN documents d ON c.document_id = d.id
+            JOIN sections s ON c.section_id = s.id
+            WHERE c.section_id = ?
+            """,
+            (section_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT c.id AS chunk_id, c.content, c.page_label, c.section_id,
+                   d.filename,
+                   s.name_tr AS section_name_tr, s.name_nl AS section_name_nl, s.name_fr AS section_name_fr
+            FROM chunks c
+            JOIN documents d ON c.document_id = d.id
+            JOIN sections s ON c.section_id = s.id
+            """
+        ).fetchall()
+    conn.close()
+
+    if not rows:
+        return []
+
+    scored: list[tuple[float, Any]] = []
+    for r in rows:
+        lex_score = _compute_lexical_score(tokens, r["content"], r["page_label"])
+        if lex_score > 0.0:
+            scored.append((lex_score, r))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    results = []
+    for score_val, r in scored[:top_k]:
+        results.append(
+            {
+                "chunk_id": r["chunk_id"],
+                "content": r["content"],
+                "page_label": r["page_label"],
+                "section_id": r["section_id"],
+                "filename": r["filename"],
+                "section_name_tr": r["section_name_tr"],
+                "section_name_nl": r["section_name_nl"],
+                "section_name_fr": r["section_name_fr"],
+                "score": float(score_val),
+                "vector_score": 0.0,
+            }
+        )
+    return results
+
+
 # ---------------- SIK SORULAN KARTLAR (FAQ) ----------------
 
 def get_faq_cards(section_id: int | None = None) -> list[dict[str, Any]]:

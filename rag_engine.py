@@ -34,6 +34,8 @@ FREE_TIER_SAFE_PER_MINUTE = 90
 EMBED_BATCH_SIZE = 20
 
 _ACTIVE_GENERATION_MODEL: str | None = None
+_QUERY_EMBED_CACHE: dict[str, list[float]] = {}
+_QUERY_EMBED_CACHE_MAX = 256
 
 
 class RagAnswerSchema(BaseModel):
@@ -282,7 +284,8 @@ def embed_texts(
         if progress_callback:
             progress_callback(done_now, display_total, None)
 
-        max_retries = 8
+        is_query_task = (task_type == "RETRIEVAL_QUERY")
+        max_retries = 2 if is_query_task else 8
         for attempt in range(max_retries):
             try:
                 response = client.models.embed_content(
@@ -310,6 +313,8 @@ def embed_texts(
                 is_transient = _is_transient_server_error(err_str)
 
                 if is_rate_limit and not is_daily_limit and attempt < max_retries - 1:
+                    if is_query_task:
+                        break  # Canli soruda kullaniciyi 1 dk bekletmek yerine yerel aramaya gec
                     wait_sec = _extract_retry_seconds(err_str, default_sec=62)
                     _sleep_with_callback(wait_sec, initial_done + len(all_embeddings), display_total, progress_callback)
                     sent_in_window = 0
@@ -317,7 +322,7 @@ def embed_texts(
                     continue
 
                 if is_transient and attempt < max_retries - 1:
-                    wait_sec = min(10 * (attempt + 1), 60)
+                    wait_sec = 2 if is_query_task else min(10 * (attempt + 1), 60)
                     _sleep_with_callback(wait_sec, initial_done + len(all_embeddings), display_total, progress_callback)
                     continue
 
@@ -518,6 +523,68 @@ def _merge_unique_chunks(primary: list[dict[str, Any]], secondary: list[dict[str
     return merged
 
 
+def _try_get_query_embedding(question: str) -> list[float] | None:
+    """Soru vektorunu bellek onbelleginden veya API'den alir; kota doluysa None doner."""
+    cache_key = question.strip().lower()
+    if cache_key in _QUERY_EMBED_CACHE:
+        return _QUERY_EMBED_CACHE[cache_key]
+    try:
+        vec = embed_texts([question], task_type="RETRIEVAL_QUERY")[0]
+        if len(_QUERY_EMBED_CACHE) >= _QUERY_EMBED_CACHE_MAX:
+            _QUERY_EMBED_CACHE.pop(next(iter(_QUERY_EMBED_CACHE)))
+        _QUERY_EMBED_CACHE[cache_key] = vec
+        return vec
+    except Exception:
+        return None
+
+
+def _expand_multilingual_keywords(question: str) -> list[str]:
+    """Embedding kotasi dolu oldugunda farkli dildeki kaynaklari yakalamak icin anahtar kelime genisletir."""
+    try:
+        client = _get_client()
+        resp = _generate_content_with_retry(
+            client=client,
+            model=get_generation_model(),
+            contents=(
+                "Extract 3 to 5 core topic keywords from the question below and provide their equivalents "
+                "in Turkish, Dutch, French, and English for searching a religious/school knowledge base. "
+                "Reply ONLY as a comma-separated list of single words (no explanations).\n\n"
+                f"Question: {question}"
+            ),
+            config=types.GenerateContentConfig(temperature=0.0),
+            max_retries=2,
+        )
+        raw = (resp.text or "").strip()
+        words = [w.strip() for w in re.split(r"[,;\n]+", raw) if w.strip()]
+        return words[:20]
+    except Exception:
+        return []
+
+
+def _retrieve_chunks_resilient(
+    question: str,
+    query_embedding: list[float] | None,
+    section_id: int | None,
+    extra_keywords: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Vektor mevcutsa hibrit arama, kota doluysa 0-kota yerel anahtar kelime aramasi yapar."""
+    if query_embedding is not None:
+        chunks = db.search_similar_chunks(
+            query_embedding,
+            section_id=section_id,
+            top_k=RETRIEVAL_TOP_K,
+            query_text=question,
+        )
+        return [c for c in chunks if c["score"] >= MIN_SIMILARITY]
+
+    return db.search_chunks_lexical(
+        query_text=question,
+        section_id=section_id,
+        top_k=RETRIEVAL_TOP_K,
+        extra_keywords=extra_keywords,
+    )
+
+
 def answer_question(
     question: str,
     ui_lang: str = "tr",
@@ -542,28 +609,26 @@ def answer_question(
             "used_general_knowledge": False,
         }
 
-    query_embedding = embed_texts([question], task_type="RETRIEVAL_QUERY")[0]
+    # Embedding kotasi doluysa hata vermek yerine 0-kota yerel aramaya otomatik gec
+    query_embedding = _try_get_query_embedding(question)
+    extra_keywords: list[str] | None = None
+    if query_embedding is None:
+        quick_hits = db.search_chunks_lexical(question, section_id=section_id, top_k=3)
+        if len(quick_hits) < 2:
+            extra_keywords = _expand_multilingual_keywords(question)
+
     detected_lang = ui_lang
 
     if section_id is not None:
-        sec_chunks = db.search_similar_chunks(
-            query_embedding,
-            section_id=section_id,
-            top_k=RETRIEVAL_TOP_K,
-            query_text=question,
+        sec_chunks = _retrieve_chunks_resilient(
+            question, query_embedding, section_id=section_id, extra_keywords=extra_keywords
         )
-        sec_chunks = [c for c in sec_chunks if c["score"] >= MIN_SIMILARITY]
 
         if sec_chunks:
-            # Akademik zengin modda bolumde az parca varsa diger bolumlerden de destekleyici baglam ekle
             if active_mode == ANSWER_MODE_ENRICHED and len(sec_chunks) < 4:
-                global_extra = db.search_similar_chunks(
-                    query_embedding,
-                    section_id=None,
-                    top_k=RETRIEVAL_TOP_K,
-                    query_text=question,
+                global_extra = _retrieve_chunks_resilient(
+                    question, query_embedding, section_id=None, extra_keywords=extra_keywords
                 )
-                global_extra = [c for c in global_extra if c["score"] >= MIN_SIMILARITY]
                 combined = _merge_unique_chunks(sec_chunks, global_extra, limit=RETRIEVAL_TOP_K)
             else:
                 combined = sec_chunks
@@ -574,13 +639,9 @@ def answer_question(
                 res["scope"] = "section"
                 return res
 
-        all_chunks = db.search_similar_chunks(
-            query_embedding,
-            section_id=None,
-            top_k=RETRIEVAL_TOP_K,
-            query_text=question,
+        all_chunks = _retrieve_chunks_resilient(
+            question, query_embedding, section_id=None, extra_keywords=extra_keywords
         )
-        all_chunks = [c for c in all_chunks if c["score"] >= MIN_SIMILARITY]
         if all_chunks:
             res = _generate_from_chunks(question, all_chunks, ui_lang, mode=active_mode)
             detected_lang = res["language"]
@@ -588,13 +649,9 @@ def answer_question(
                 res["scope"] = "global_fallback"
                 return res
     else:
-        all_chunks = db.search_similar_chunks(
-            query_embedding,
-            section_id=None,
-            top_k=RETRIEVAL_TOP_K,
-            query_text=question,
+        all_chunks = _retrieve_chunks_resilient(
+            question, query_embedding, section_id=None, extra_keywords=extra_keywords
         )
-        all_chunks = [c for c in all_chunks if c["score"] >= MIN_SIMILARITY]
         if all_chunks:
             res = _generate_from_chunks(question, all_chunks, ui_lang, mode=active_mode)
             detected_lang = res["language"]
@@ -602,7 +659,6 @@ def answer_question(
                 res["scope"] = "global"
                 return res
 
-    # Akademik zengin modda kaynakta dogrudan eslesme yoksa yine de akademik cercevede profesyonel cevap uret
     if active_mode == ANSWER_MODE_ENRICHED:
         res = _generate_from_chunks(question, [], ui_lang, mode=active_mode)
         if res["found"]:

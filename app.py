@@ -117,7 +117,7 @@ if not rag.is_api_key_configured():
     st.stop()
 
 
-# Temiz ve sade görünüm için hafif stil
+# Temiz ve sade görünüm için stil
 st.markdown(
     """
     <style>
@@ -138,7 +138,7 @@ st.markdown(
         border-radius: 999px;
         font-size: 0.8em;
         font-weight: 600;
-        margin-bottom: 8px;
+        margin: 0 6px 8px 0;
     }
     .badge-ai {
         display: inline-block;
@@ -148,7 +148,7 @@ st.markdown(
         border-radius: 999px;
         font-size: 0.8em;
         font-weight: 600;
-        margin-bottom: 8px;
+        margin: 0 6px 8px 0;
     }
     .badge-enriched {
         display: inline-block;
@@ -158,25 +158,37 @@ st.markdown(
         border-radius: 999px;
         font-size: 0.8em;
         font-weight: 600;
-        margin-bottom: 8px;
+        margin: 0 6px 8px 0;
+    }
+    .badge-consistent {
+        display: inline-block;
+        background-color: #f3e8ff;
+        color: #6b21a8;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 0.78em;
+        font-weight: 600;
+        margin: 0 6px 8px 0;
     }
     .source-card {
         background-color: #f8fafc;
         border-left: 3px solid #0d9488;
-        padding: 8px 12px;
+        padding: 9px 12px;
         border-radius: 6px;
         margin: 6px 0;
         font-size: 0.9em;
         color: #1e293b;
+        line-height: 1.5;
     }
     .academic-ref-card {
         background-color: #f8fafc;
         border-left: 3px solid #2563eb;
-        padding: 8px 12px;
+        padding: 9px 12px;
         border-radius: 6px;
         margin: 6px 0;
         font-size: 0.9em;
         color: #1e293b;
+        line-height: 1.5;
     }
     .ref-code-k {
         display: inline-block;
@@ -206,6 +218,42 @@ st.markdown(
         padding: 1px 7px;
         border-radius: 999px;
         margin-left: 6px;
+    }
+    .ref-link-btn {
+        display: inline-block;
+        background-color: #eff6ff;
+        color: #1d4ed8 !important;
+        border: 1px solid #bfdbfe;
+        font-size: 0.78em;
+        font-weight: 600;
+        padding: 1px 8px;
+        border-radius: 999px;
+        margin-left: 6px;
+        text-decoration: none !important;
+    }
+    .ref-link-btn:hover {
+        background-color: #dbeafe;
+    }
+    .full-passage-details {
+        margin-top: 8px;
+        background-color: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 6px;
+        padding: 6px 10px;
+        font-size: 0.88em;
+        color: #334155;
+    }
+    .full-passage-details summary {
+        cursor: pointer;
+        font-weight: 600;
+        color: #0f766e;
+    }
+    .full-passage-body {
+        margin-top: 8px;
+        white-space: pre-wrap;
+        line-height: 1.55;
+        max-height: 320px;
+        overflow-y: auto;
     }
     .methodology-note {
         background-color: #f1f5f9;
@@ -249,16 +297,25 @@ def _safe_json_list(raw_val: str | list | None) -> list:
         return []
 
 
+def _is_valid_http_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return u.startswith("https://") or u.startswith("http://")
+
+
 def _format_source_citation_parts(src: dict, display_lang: str, idx: int) -> dict[str, str]:
-    ref_code = (src.get("ref_code") or f"K{idx}").strip()
+    ref_code = (src.get("ref_code") or src.get("code") or f"K{idx}").strip()
     title = (src.get("display_title") or "").strip() or db.clean_filename_to_title(src.get("filename", ""))
     author = (src.get("author_org") or "").strip()
     year = (src.get("pub_year") or "").strip()
     src_type_key = (src.get("source_type") or "institution").strip()
+    if src_type_key not in SOURCE_TYPE_KEYS:
+        src_type_key = "institution"
     src_type_label = t(f"src_type_{src_type_key}", display_lang)
     sec_name = get_localized(src, "section_name", display_lang)
     loc_text = format_page_label(src.get("page_label", ""), display_lang)
     excerpt = (src.get("excerpt") or "").strip()
+    full_content = (src.get("full_content") or "").strip()
+    source_url = (src.get("source_url") or "").strip()
 
     bib_pieces: list[str] = []
     if author:
@@ -271,6 +328,8 @@ def _format_source_citation_parts(src: dict, display_lang: str, idx: int) -> dic
     plain_line = f"[{ref_code}] " + " — ".join(bib_pieces)
     if sec_name:
         plain_line += f" ({sec_name})"
+    if _is_valid_http_url(source_url):
+        plain_line += f" | {source_url}"
 
     return {
         "ref_code": ref_code,
@@ -281,6 +340,8 @@ def _format_source_citation_parts(src: dict, display_lang: str, idx: int) -> dic
         "sec_name": sec_name,
         "loc_text": loc_text,
         "excerpt": excerpt,
+        "full_content": full_content,
+        "source_url": source_url,
         "plain_line": plain_line,
     }
 
@@ -301,14 +362,17 @@ def _build_copyable_bibliography(
             lines.append("")
         lines.append(t("academic_refs_heading", display_lang) + ":")
         for idx, ref in enumerate(academic_refs, start=1):
-            code = (ref.get("ref_code") or f"A{idx}").strip()
+            code = (ref.get("ref_code") or ref.get("code") or f"A{idx}").strip()
             title = (ref.get("title") or "").strip()
             cat_key = (ref.get("category") or "general_academic").strip()
             cat_lbl = t(f"ref_cat_{cat_key}", display_lang)
             note = (ref.get("note") or "").strip()
+            url = (ref.get("url") or "").strip()
             entry = f"- [{code}] {title} ({cat_lbl})"
             if note:
                 entry += f" — {note}"
+            if _is_valid_http_url(url):
+                entry += f" | {url}"
             lines.append(entry)
     return "\n".join(lines).strip()
 
@@ -320,7 +384,7 @@ def render_citations_panel(
     display_lang: str,
 ) -> None:
     sources = sources or []
-    academic_refs = academic_refs or []
+    academic_refs = rag.enrich_academic_refs(academic_refs or [])
 
     if not evidence_level:
         if sources and academic_refs:
@@ -352,35 +416,69 @@ def render_citations_panel(
 
             loc_html = f' · 📍 {html.escape(p["loc_text"])}' if p["loc_text"] else ""
             sec_html = f' · 📁 {html.escape(p["sec_name"])}' if p["sec_name"] else ""
+            link_html = ""
+            if _is_valid_http_url(p["source_url"]):
+                link_html = (
+                    f'<a class="ref-link-btn" href="{html.escape(p["source_url"], quote=True)}" '
+                    f'target="_blank" rel="noopener noreferrer">🔗 {html.escape(t("open_source_link", display_lang))}</a>'
+                )
+
             card_html = (
                 f'<div class="source-card">'
                 f'<span class="ref-code-k">{html.escape(p["ref_code"])}</span>'
                 f'{author_html}<strong><em>{html.escape(p["title"])}</em></strong>'
                 f'{loc_html}{sec_html}'
                 f'<span class="ref-meta-pill">{html.escape(p["src_type_label"])}</span>'
+                f'{link_html}'
                 f'</div>'
             )
             st.markdown(card_html, unsafe_allow_html=True)
-            if p["excerpt"]:
+
+            if p["excerpt"] or p["full_content"]:
                 with st.expander(f'🔎 [{p["ref_code"]}] {t("view_excerpt_label", display_lang)}', expanded=False):
-                    st.markdown(f'> "{p["excerpt"]}"')
+                    if p["excerpt"]:
+                        st.markdown(f'> "{p["excerpt"]}"')
+                    if p["full_content"] and len(p["full_content"]) > len(p["excerpt"]) + 20:
+                        full_html = (
+                            f'<details class="full-passage-details">'
+                            f'<summary>📖 {html.escape(t("view_full_passage", display_lang))}</summary>'
+                            f'<div class="full-passage-body">{html.escape(p["full_content"])}</div>'
+                            f'</details>'
+                        )
+                        st.markdown(full_html, unsafe_allow_html=True)
+                    meta_footer = []
                     if src.get("filename"):
-                        st.caption(f'📄 {src["filename"]}  |  📍 {p["loc_text"]}')
+                        meta_footer.append(f'📄 {src["filename"]}')
+                    if p["loc_text"]:
+                        meta_footer.append(f'📍 {p["loc_text"]}')
+                    if meta_footer:
+                        st.caption("  |  ".join(meta_footer))
 
     if academic_refs:
         st.caption(f"🎓 {t('academic_refs_heading', display_lang)}")
         for idx, ref in enumerate(academic_refs, start=1):
-            code = (ref.get("ref_code") or f"A{idx}").strip()
+            code = (ref.get("ref_code") or ref.get("code") or f"A{idx}").strip()
             title = (ref.get("title") or "").strip()
             cat_key = (ref.get("category") or "general_academic").strip()
             cat_lbl = t(f"ref_cat_{cat_key}", display_lang)
             note = (ref.get("note") or "").strip()
+            url = (ref.get("url") or "").strip()
+            url_label = (ref.get("url_label") or t("open_source_link", display_lang)).strip()
+
+            link_html = ""
+            if _is_valid_http_url(url):
+                link_html = (
+                    f'<a class="ref-link-btn" href="{html.escape(url, quote=True)}" '
+                    f'target="_blank" rel="noopener noreferrer">🔗 {html.escape(url_label)} ↗</a>'
+                )
+
             note_html = f'<br><span style="color:#475569;font-size:0.92em;">{html.escape(note)}</span>' if note else ""
             ref_html = (
                 f'<div class="academic-ref-card">'
                 f'<span class="ref-code-a">{html.escape(code)}</span>'
                 f'<strong>{html.escape(title)}</strong>'
                 f'<span class="ref-meta-pill">{html.escape(cat_lbl)}</span>'
+                f'{link_html}'
                 f'{note_html}'
                 f'</div>'
             )
@@ -411,22 +509,21 @@ def render_sources(sources: list[dict], display_lang: str) -> None:
 def render_answer_badge(result: dict, display_lang: str) -> None:
     if not result.get("found"):
         return
+    badges: list[str] = []
     ev = result.get("evidence_level")
     if ev == "archive_verified" or (not ev and not result.get("used_general_knowledge")):
-        st.markdown(
-            f'<span class="badge-approved">🏛️ {t("badge_archive_verified", display_lang)}</span>',
-            unsafe_allow_html=True,
-        )
+        badges.append(f'<span class="badge-approved">🏛️ {html.escape(t("badge_archive_verified", display_lang))}</span>')
     elif ev == "hybrid_verified" or (not ev and result.get("used_general_knowledge") and result.get("sources")):
-        st.markdown(
-            f'<span class="badge-enriched">🎓 {t("badge_hybrid_verified", display_lang)}</span>',
-            unsafe_allow_html=True,
-        )
+        badges.append(f'<span class="badge-enriched">🎓 {html.escape(t("badge_hybrid_verified", display_lang))}</span>')
     else:
-        st.markdown(
-            f'<span class="badge-ai">🎓 {t("badge_academic_general", display_lang)}</span>',
-            unsafe_allow_html=True,
-        )
+        badges.append(f'<span class="badge-ai">🎓 {html.escape(t("badge_academic_general", display_lang))}</span>')
+
+    if result.get("from_approved_faq"):
+        badges.append(f'<span class="badge-approved">✓ {html.escape(t("badge_approved_faq", display_lang))}</span>')
+    elif result.get("from_qa_cache"):
+        badges.append(f'<span class="badge-consistent">🔒 {html.escape(t("badge_qa_cached", display_lang))}</span>')
+
+    st.markdown("".join(badges), unsafe_allow_html=True)
 
 
 # ---------------- ÜST MENÜ VE DİL SEÇİCİ ----------------
@@ -489,27 +586,52 @@ def render_home_page() -> None:
     if submitted and q_text.strip():
         with st.spinner(t("searching", lang)):
             try:
-                result = rag.answer_question(q_text.strip(), ui_lang=lang, section_id=None)
-                st.markdown(f"#### {t('answer_heading', result['language'])}")
-                with st.container(border=True):
-                    render_answer_badge(result, result["language"])
-                    st.markdown(result["answer"])
-                    if result["found"]:
-                        render_citations_panel(
-                            result.get("sources"),
-                            result.get("academic_references"),
-                            result.get("evidence_level"),
-                            result["language"],
-                        )
+                res = rag.answer_question(q_text.strip(), ui_lang=lang, section_id=None)
+                st.session_state["last_global_qa"] = {"question": q_text.strip(), "result": res}
             except Exception as exc:
                 st.error(f"{t('error_prefix', lang)}: {exc}")
+
+    last_global = st.session_state.get("last_global_qa")
+    if last_global and last_global.get("result"):
+        result = last_global["result"]
+        ans_lang = result["language"]
+        st.markdown(f"#### {t('answer_heading', ans_lang)}")
+        with st.container(border=True):
+            render_answer_badge(result, ans_lang)
+            st.markdown(result["answer"])
+            if result["found"]:
+                render_citations_panel(
+                    result.get("sources"),
+                    result.get("academic_references"),
+                    result.get("evidence_level"),
+                    ans_lang,
+                )
+            if not result.get("from_approved_faq") and st.button(
+                t("regenerate_answer_btn", ans_lang),
+                key="regen_global_qa_btn",
+            ):
+                with st.spinner(t("searching", lang)):
+                    try:
+                        fresh = rag.answer_question(
+                            last_global["question"],
+                            ui_lang=lang,
+                            section_id=None,
+                            force_refresh=True,
+                        )
+                        st.session_state["last_global_qa"] = {
+                            "question": last_global["question"],
+                            "result": fresh,
+                        }
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"{t('error_prefix', lang)}: {exc}")
 
     st.divider()
 
     st.subheader(f"📚 {t('sections_heading', lang)}")
     sections = db.get_all_sections()
     if not sections:
-        st.info("Henüz bölüm yok.")
+        st.info(t("no_sections_yet", lang))
         return
 
     cols = st.columns(2)
@@ -587,12 +709,18 @@ def render_section_page() -> None:
                 with st.container(border=True):
                     st.markdown(f"#### 📌 {card_title}")
                     if fixed_ans:
-                        st.markdown(f'<span class="badge-approved">✓ {t("badge_approved", lang)}</span>', unsafe_allow_html=True)
+                        st.markdown(
+                            f'<span class="badge-approved">✓ {html.escape(t("badge_approved", lang))}</span>',
+                            unsafe_allow_html=True,
+                        )
                         st.markdown(fixed_ans)
                         if fixed_sources or fixed_arefs:
                             render_citations_panel(fixed_sources, fixed_arefs, None, lang)
                     elif cached_ans:
-                        st.markdown(f'<span class="badge-ai">⚡ {t("badge_cached", lang)}</span>', unsafe_allow_html=True)
+                        st.markdown(
+                            f'<span class="badge-ai">⚡ {html.escape(t("badge_cached", lang))}</span>',
+                            unsafe_allow_html=True,
+                        )
                         st.markdown(cached_ans)
                         render_citations_panel(cached_sources, cached_arefs, None, lang)
                     else:
@@ -634,26 +762,51 @@ def render_section_page() -> None:
         )
         sec_submit = st.form_submit_button(t("ask_button", lang), type="primary")
 
+    sec_state_key = f"last_section_qa_{sec_id}"
     if sec_submit and sec_q.strip():
         with st.spinner(t("searching", lang)):
             try:
                 res = rag.answer_question(sec_q.strip(), ui_lang=lang, section_id=sec_id)
-                ans_lang = res["language"]
-                st.markdown(f"#### {t('answer_heading', ans_lang)}")
-                with st.container(border=True):
-                    if res.get("scope") == "global_fallback":
-                        st.info(t("fallback_notice", ans_lang))
-                    render_answer_badge(res, ans_lang)
-                    st.markdown(res["answer"])
-                    if res["found"]:
-                        render_citations_panel(
-                            res.get("sources"),
-                            res.get("academic_references"),
-                            res.get("evidence_level"),
-                            ans_lang,
-                        )
+                st.session_state[sec_state_key] = {"question": sec_q.strip(), "result": res}
             except Exception as exc:
                 st.error(f"{t('error_prefix', lang)}: {exc}")
+
+    last_sec = st.session_state.get(sec_state_key)
+    if last_sec and last_sec.get("result"):
+        res = last_sec["result"]
+        ans_lang = res["language"]
+        st.markdown(f"#### {t('answer_heading', ans_lang)}")
+        with st.container(border=True):
+            if res.get("scope") == "global_fallback":
+                st.info(t("fallback_notice", ans_lang))
+            render_answer_badge(res, ans_lang)
+            st.markdown(res["answer"])
+            if res["found"]:
+                render_citations_panel(
+                    res.get("sources"),
+                    res.get("academic_references"),
+                    res.get("evidence_level"),
+                    ans_lang,
+                )
+            if not res.get("from_approved_faq") and st.button(
+                t("regenerate_answer_btn", ans_lang),
+                key=f"regen_sec_qa_btn_{sec_id}",
+            ):
+                with st.spinner(t("searching", lang)):
+                    try:
+                        fresh = rag.answer_question(
+                            last_sec["question"],
+                            ui_lang=lang,
+                            section_id=sec_id,
+                            force_refresh=True,
+                        )
+                        st.session_state[sec_state_key] = {
+                            "question": last_sec["question"],
+                            "result": fresh,
+                        }
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"{t('error_prefix', lang)}: {exc}")
 
 
 # ---------------- YÖNETİM PANELİ: İÇERİK UZMANI SEKMESİ ----------------
@@ -1068,11 +1221,7 @@ def render_admin_page() -> None:
             st.rerun()
 
     if IS_CLOUD_ENV:
-        st.info(
-            "☁️ **Bulut (İnternet) Modu:** Bu sitede yaptığınız yeni kaynak veya kart değişiklikleri "
-            "sunucu uyuyup yeniden başladığında sıfırlanabilir. Kalıcı güncellemeleri kendi bilgisayarınızdaki "
-            "yerel uygulamadan yapıp güncel `data/app.db` dosyasını GitHub'a yüklemeniz önerilir."
-        )
+        st.info(t("cloud_env_notice", lang))
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs(
         [
@@ -1100,16 +1249,16 @@ def render_admin_page() -> None:
         with fb1:
             if st.button(t("folder_open_btn", lang), use_container_width=True):
                 if not fsync.open_kaynaklar_folder():
-                    st.info(f"Klasör yolu: {fsync.KAYNAKLAR_DIR}")
+                    st.info(f"📁 {fsync.KAYNAKLAR_DIR}")
         with fb2:
             if st.button(t("folder_refresh_btn", lang), use_container_width=True):
                 st.rerun()
 
         if not sections:
-            st.warning("Önce 'Bölüm Yönetimi' sekmesinden en az bir bölüm ekleyin.")
+            st.warning(t("faq_add_sec_first", lang))
         else:
             default_root_sec = st.selectbox(
-                "Doğrudan ana 'kaynaklar' klasörüne atılan dosyalar hangi bölüme eklensin?",
+                t("folder_default_sec_label", lang),
                 options=list(section_options.keys()),
                 format_func=lambda sid: section_options[sid],
                 key="folder_default_sec",
@@ -1127,15 +1276,24 @@ def render_admin_page() -> None:
             if not scanned_items:
                 st.info(t("folder_empty", lang))
             else:
-                with st.expander(f"📋 Klasörde bulunan dosyalar ({len(scanned_items)} adet)", expanded=bool(new_items or partial_items)):
+                with st.expander(
+                    t("folder_files_found", lang, count=len(scanned_items)),
+                    expanded=bool(new_items or partial_items),
+                ):
+                    chunks_word = t("folder_chunks_word", lang)
                     for item in scanned_items:
                         sec_name_loc = get_localized(item, "section_name", lang)
                         if item["status"] == "ready":
-                            badge = f"✅ {t('doc_status_ready', lang)} ({item['done_chunks']} parça)"
+                            badge = f"✅ {t('doc_status_ready', lang)} ({item['done_chunks']} {chunks_word})"
                         elif item["status"] == "in_progress":
-                            badge = f"⏳ {t('doc_status_partial', lang)} ({item['done_chunks']}/{item['total_chunks']} parça — kaldığı yerden devam eder)"
+                            badge = t(
+                                "folder_badge_partial_resume",
+                                lang,
+                                done=item["done_chunks"],
+                                total=item["total_chunks"],
+                            )
                         else:
-                            badge = "🆕 Yeni"
+                            badge = t("folder_badge_new", lang)
                         st.markdown(f"- **{item['rel_path']}** ({item['size_kb']} KB) → 📁 *{sec_name_loc}* | {badge}")
 
                 pending_queue = partial_items + new_items
@@ -1143,7 +1301,7 @@ def render_admin_page() -> None:
                     st.success(t("folder_all_synced", lang))
                 else:
                     if st.button(
-                        f"{t('folder_scan_btn', lang)} ({len(pending_queue)} dosya)",
+                        f"{t('folder_scan_btn', lang)} ({len(pending_queue)})",
                         type="primary",
                         use_container_width=True,
                     ):
@@ -1155,7 +1313,7 @@ def render_admin_page() -> None:
 
                         for f_idx, item in enumerate(pending_queue, start=1):
                             status_box.info(
-                                f"📄 [{f_idx}/{len(pending_queue)}] **{item['filename']}** okunuyor..."
+                                f"📄 [{f_idx}/{len(pending_queue)}] **{item['filename']}** ..."
                             )
                             file_bar.progress(0)
 
@@ -1191,12 +1349,9 @@ def render_admin_page() -> None:
 
                         status_box.empty()
                         if ok_files > 0:
-                            st.success(f"✅ {ok_files} dosya başarıyla işlendi ve kaydedildi!")
+                            st.success(t("folder_synced_ok", lang, count=ok_files))
                         if failed_files:
-                            st.error(
-                                "Bazı dosyalar yarım kaldı veya okunamadı (işlenen parçalar kaydedildi; tekrar tarayarak kaldığınız yerden devam edebilirsiniz):\n\n- "
-                                + "\n- ".join(failed_files)
-                            )
+                            st.error(t("folder_partial_error", lang) + "\n\n- " + "\n- ".join(failed_files))
                         else:
                             st.rerun()
 
@@ -1205,7 +1360,7 @@ def render_admin_page() -> None:
         # 2) KLASİK TEK DOSYA YÜKLEME (YEDEK)
         with st.expander(t("classic_upload_expander", lang), expanded=False):
             if not sections:
-                st.warning("Önce 'Bölüm Yönetimi' sekmesinden en az bir bölüm ekleyin.")
+                st.warning(t("faq_add_sec_first", lang))
             else:
                 with st.form("upload_doc_form"):
                     sel_sec_id = st.selectbox(
@@ -1213,7 +1368,7 @@ def render_admin_page() -> None:
                         options=list(section_options.keys()),
                         format_func=lambda sid: section_options[sid],
                     )
-                    doc_lang_opts = {"auto": "Otomatik Algıla / Auto", **DOC_LANGUAGES}
+                    doc_lang_opts = {"auto": t("doc_lang_auto", lang), **DOC_LANGUAGES}
                     sel_doc_lang = st.selectbox(
                         t("select_doc_lang", lang),
                         options=list(doc_lang_opts.keys()),
@@ -1227,7 +1382,7 @@ def render_admin_page() -> None:
 
                 if upload_btn:
                     if not uploaded_file:
-                        st.warning("Lütfen bir dosya seçin.")
+                        st.warning(t("select_file_warning", lang))
                     else:
                         progress_bar = st.progress(0)
                         status_box = st.empty()
@@ -1269,15 +1424,18 @@ def render_admin_page() -> None:
         c_head, c_btn = st.columns([7, 3])
         with c_head:
             st.subheader(t("existing_docs", lang))
+            st.caption(t("archive_version_label", lang, ver=db.get_archive_version()))
         with c_btn:
             if st.button(t("clear_all_cache_btn", lang), use_container_width=True):
                 db.clear_faq_cache()
+                db.clear_qa_cache()
                 st.success(t("cache_cleared", lang))
 
         docs = db.get_documents()
         if not docs:
             st.info(t("no_docs", lang))
         else:
+            chunks_word = t("folder_chunks_word", lang)
             for d in docs:
                 with st.container(border=True):
                     dc1, dc2 = st.columns([8, 2])
@@ -1293,6 +1451,7 @@ def render_admin_page() -> None:
                         disp_title = (d.get("display_title") or "").strip()
                         author_org = (d.get("author_org") or "").strip()
                         pub_year = (d.get("pub_year") or "").strip()
+                        source_url = (d.get("source_url") or "").strip()
                         src_type_key = (d.get("source_type") or "institution").strip()
                         if src_type_key not in SOURCE_TYPE_KEYS:
                             src_type_key = "institution"
@@ -1308,10 +1467,12 @@ def render_admin_page() -> None:
                         if pub_year:
                             meta_line.append(f"📅 {pub_year}")
                         meta_line.append(f"🏷️ {src_type_lbl}")
+                        if _is_valid_http_url(source_url):
+                            meta_line.append(f"🔗 [{t('open_source_link', lang)}]({source_url})")
                         st.caption("  •  ".join(meta_line))
                         st.caption(
                             f"📁 {sec_label}  •  🌐 {lang_label}  •  "
-                            f"🧩 {d['chunk_count']} parça  •  🕒 {d['uploaded_at']}"
+                            f"🧩 {d['chunk_count']} {chunks_word}  •  🕒 {d['uploaded_at']}"
                         )
                     with dc2:
                         if st.button(t("delete_btn", lang), key=f"del_doc_{d['id']}", use_container_width=True):
@@ -1330,13 +1491,13 @@ def render_admin_page() -> None:
                                 m_author = st.text_input(
                                     t("meta_author_label", lang),
                                     value=author_org,
-                                    placeholder="Örn: Diyanet İşleri Başkanlığı / KU Leuven",
+                                    placeholder="KU Leuven / Onderwijs Vlaanderen / Diyanet",
                                 )
                             with mc2:
                                 m_year = st.text_input(
                                     t("meta_year_label", lang),
                                     value=pub_year,
-                                    placeholder="Örn: 2024",
+                                    placeholder="2024",
                                 )
                                 m_type = st.selectbox(
                                     t("meta_type_label", lang),
@@ -1344,9 +1505,14 @@ def render_admin_page() -> None:
                                     index=list(SOURCE_TYPE_KEYS).index(src_type_key),
                                     format_func=lambda k: t(f"src_type_{k}", lang),
                                 )
+                            m_url = st.text_input(
+                                t("meta_url_label", lang),
+                                value=source_url,
+                                placeholder="https://...",
+                            )
                             save_meta_btn = st.form_submit_button(t("save_btn", lang), type="primary")
                         if save_meta_btn:
-                            db.update_document_metadata(d["id"], m_title, m_author, m_year, m_type)
+                            db.update_document_metadata(d["id"], m_title, m_author, m_year, m_type, m_url)
                             st.success(t("meta_saved", lang))
                             st.rerun()
 
@@ -1354,7 +1520,7 @@ def render_admin_page() -> None:
     with tab2:
         st.subheader(t("add_section_heading", lang))
         with st.form("add_section_form", clear_on_submit=True):
-            icon = st.text_input("Simge (Emoji)", value="📘")
+            icon = st.text_input("Icon (Emoji)", value="📘")
             c1, c2, c3 = st.columns(3)
             with c1:
                 n_tr = st.text_input("Bölüm Adı (Türkçe)*")
@@ -1374,14 +1540,14 @@ def render_admin_page() -> None:
                 st.success(t("saved_success", lang))
                 st.rerun()
             else:
-                st.warning("Lütfen bölüm adını üç dilde de doldurun.")
+                st.warning(t("sec_fill_names_warn", lang))
 
         st.divider()
         st.subheader(t("edit_section_heading", lang))
         for s in sections:
             with st.expander(f"{s['icon']} {s['name_tr']} / {s['name_nl']} / {s['name_fr']}"):
                 with st.form(f"edit_sec_{s['id']}"):
-                    e_icon = st.text_input("Simge", value=s["icon"])
+                    e_icon = st.text_input("Icon", value=s["icon"])
                     ec1, ec2, ec3 = st.columns(3)
                     with ec1:
                         en_tr = st.text_input("Türkçe Ad", value=s["name_tr"])
@@ -1404,11 +1570,11 @@ def render_admin_page() -> None:
                     st.success(t("deleted_success", lang))
                     st.rerun()
 
-    # --- TAB 3: SIK SORULAN KARTLAR (FAQ) ---
+    # --- TAB 3: SIK SORULAN KARTLAR (FAQ) + TUTARLI QA ÖNBELLEĞİ ---
     with tab3:
         st.subheader(t("add_faq_heading", lang))
         if not sections:
-            st.warning("Önce bir bölüm ekleyin.")
+            st.warning(t("faq_add_sec_first", lang))
         else:
             with st.form("add_faq_form", clear_on_submit=True):
                 faq_sec_id = st.selectbox(
@@ -1441,7 +1607,7 @@ def render_admin_page() -> None:
                     st.success(t("saved_success", lang))
                     st.rerun()
                 else:
-                    st.warning("Lütfen kart başlığını üç dilde de doldurun.")
+                    st.warning(t("faq_fill_titles_warn", lang))
 
         st.divider()
         st.subheader(t("edit_faq_heading", lang))
@@ -1458,8 +1624,9 @@ def render_admin_page() -> None:
                     status_icons.append(f"{code.upper()}:⚪")
             status_str = " ".join(status_icons)
 
-            with st.expander(f"[{sec_lbl}] {card['title_tr']}  |  {status_str}"):
-                st.caption("🟢 Onaylı/Sabit Cevap   •   🟡 AI Önbelleği (Onay Bekliyor)   •   ⚪ Henüz Cevap Yok")
+            card_head_title = get_localized(card, "title", lang)
+            with st.expander(f"[{sec_lbl}] {card_head_title}  |  {status_str}"):
+                st.caption(t("faq_legend", lang))
 
                 for code, lang_name in LANGUAGES.items():
                     cached_val = (card.get(f"cached_answer_{code}") or "").strip()
@@ -1467,8 +1634,9 @@ def render_admin_page() -> None:
                         c_srcs = _safe_json_list(card.get(f"cached_sources_{code}"))
                         c_arefs = _safe_json_list(card.get(f"cached_academic_refs_{code}"))
                         st.info(
-                            f"**AI Önbellek Cevabı ({lang_name}):** "
-                            f"(🏛️ {len(c_srcs)} kurum kaynağı · 🎓 {len(c_arefs)} akademik referans — onaylayınca korunur)\n\n{cached_val}"
+                            f"**{t('faq_ai_cache_title', lang, lang_name=lang_name)}** "
+                            f"({t('faq_sources_count', lang, src_count=len(c_srcs), ref_count=len(c_arefs))})\n\n"
+                            f"{cached_val}"
                         )
                         if st.button(
                             f"✅ {t('approve_cache_btn', lang)} ({lang_name})",
@@ -1520,6 +1688,65 @@ def render_admin_page() -> None:
                         st.success(t("deleted_success", lang))
                         st.rerun()
 
+        st.divider()
+        qc_h, qc_b = st.columns([7, 3])
+        with qc_h:
+            st.subheader(t("qa_cache_heading", lang))
+            st.caption(t("qa_cache_desc", lang))
+        with qc_b:
+            if st.button(t("qa_cache_clear_all", lang), use_container_width=True):
+                db.clear_qa_cache()
+                st.success(t("cache_cleared", lang))
+                st.rerun()
+
+        qa_entries = db.get_qa_cache_entries(limit=50, only_current_version=True)
+        if not qa_entries:
+            st.info(t("qa_cache_empty", lang))
+        else:
+            for entry in qa_entries:
+                e_lang = entry.get("lang", "nl").upper()
+                e_hits = t("qa_cache_hits", lang, count=entry.get("hit_count", 1))
+                e_srcs = _safe_json_list(entry.get("sources_json"))
+                e_arefs = _safe_json_list(entry.get("academic_refs_json"))
+                with st.expander(f"[{e_lang}] {entry['original_question']}  •  {e_hits}"):
+                    st.caption(
+                        f"🏛️ {len(e_srcs)} · 🎓 {len(e_arefs)} · 🕒 {entry.get('updated_at', '')}"
+                    )
+                    st.markdown(entry["answer"])
+                    if sections:
+                        pc1, pc2, pc3 = st.columns([5, 3, 2])
+                        default_sec_idx = 0
+                        sec_keys = list(section_options.keys())
+                        if entry.get("section_id") in sec_keys:
+                            default_sec_idx = sec_keys.index(entry["section_id"])
+                        with pc1:
+                            promo_sec_id = st.selectbox(
+                                t("select_section", lang),
+                                options=sec_keys,
+                                index=default_sec_idx,
+                                format_func=lambda sid: section_options[sid],
+                                key=f"promo_sec_{entry['id']}",
+                                label_visibility="collapsed",
+                            )
+                        with pc2:
+                            if st.button(
+                                t("qa_cache_promote_btn", lang),
+                                key=f"promo_btn_{entry['id']}",
+                                use_container_width=True,
+                            ):
+                                db.promote_qa_cache_to_faq(entry["id"], promo_sec_id)
+                                st.success(t("qa_cache_promoted_ok", lang))
+                                st.rerun()
+                        with pc3:
+                            if st.button(
+                                f"🗑️ {t('delete_btn', lang)}",
+                                key=f"del_qa_cache_{entry['id']}",
+                                use_container_width=True,
+                            ):
+                                db.delete_qa_cache_entry(entry["id"])
+                                st.success(t("deleted_success", lang))
+                                st.rerun()
+
     # --- TAB 4: İÇERİK UZMANI ---
     with tab4:
         render_expert_tab(sections, section_options)
@@ -1554,59 +1781,49 @@ def render_admin_page() -> None:
                 )
             st.success(t("mode_saved_notice", lang))
             if IS_CLOUD_ENV:
-                st.caption(
-                    "Bulutta kalıcı olması için yerel uygulamadan güncel `app.db` yükleyebilir "
-                    f'veya Streamlit Secrets\'a `ANSWER_MODE = "{chosen_mode}"` ekleyebilirsiniz.'
-                )
+                st.caption(f'Streamlit Secrets: `ANSWER_MODE = "{chosen_mode}"`')
 
         st.divider()
-        st.subheader("🔑 API Anahtarı, Model ve Yönetici Şifresi")
+        st.subheader(t("settings_api_heading", lang))
         with st.form("settings_update_form"):
             new_api_key = st.text_input(
-                "Gemini API Anahtarı",
+                t("settings_api_key_label", lang),
                 value=os.getenv("GEMINI_API_KEY", ""),
                 type="password",
             )
             new_admin_pwd = st.text_input(
-                "Yönetici Şifresi",
+                t("settings_admin_pwd_label", lang),
                 value=os.getenv("ADMIN_PASSWORD", ""),
                 type="password",
             )
             new_model_name = st.text_input(
-                "Gemini Model Adı",
+                t("settings_model_label", lang),
                 value=rag.get_generation_model(),
-                help="Önerilen: gemini-3.5-flash-lite (hızlı/düşük kota) veya gemini-3.5-flash / gemini-2.5-flash (daha derin üslup).",
+                help=t("settings_model_help", lang),
             )
             save_set_btn = st.form_submit_button(t("save_btn", lang), type="primary")
         if save_set_btn:
             if IS_CLOUD_ENV:
-                st.warning(
-                    "Bulut yayınında API anahtarı ve şifre değişiklikleri Streamlit Cloud > Settings > Secrets "
-                    "bölümünden yapılmalıdır."
-                )
+                st.warning(t("settings_cloud_warn", lang))
             elif new_api_key.strip() and new_admin_pwd.strip():
                 save_env_settings(new_api_key, new_admin_pwd, new_model_name, rag.get_answer_mode())
                 st.success(t("saved_success", lang))
             else:
-                st.error("Alanlar boş bırakılamaz.")
+                st.error(t("settings_empty_err", lang))
 
         st.divider()
-        st.subheader("☁️ İnternet Yayını İçin Veritabanını Hazırla")
-        st.caption(
-            "Bilgisayarınızda yeni kaynak taradığınızda veya kart onayladığınızda aşağıdaki butonla "
-            "tüm verilerin tek dosyada birleştirilmiş güncel `app.db` kopyasını indirip GitHub'daki `data/` "
-            "klasörüne yükleyebilirsiniz."
-        )
-        if st.button("📦 Yayına Hazır app.db Dosyasını Hazırla", use_container_width=False):
+        st.subheader(t("export_db_heading", lang))
+        st.caption(t("export_db_desc", lang))
+        if st.button(t("export_db_btn", lang), use_container_width=False):
             try:
                 st.session_state["export_db_bytes"] = db.export_clean_db_bytes()
-                st.success("Veritabanı birleştirildi ve indirmeye hazır.")
+                st.success(t("export_db_ready", lang))
             except Exception as exc:
-                st.error(f"Veritabanı hazırlanırken hata oluştu: {exc}")
+                st.error(f"{t('export_db_err', lang)}: {exc}")
 
         if st.session_state.get("export_db_bytes"):
             st.download_button(
-                "⬇️ Güncel app.db Dosyasını İndir",
+                t("export_db_download", lang),
                 data=st.session_state["export_db_bytes"],
                 file_name="app.db",
                 mime="application/octet-stream",

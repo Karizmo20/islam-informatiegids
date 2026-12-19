@@ -23,6 +23,19 @@ _SEARCH_STOPWORDS = {
     "peut", "peuvent", "signifie", "definition", "expliquer",
 }
 
+# Cache signature filler words: ONLY articles & polite fillers.
+# Intentionally preserves all question-intent words (what/when/why/how/who/where,
+# wat/wanneer/waarom/hoe, ne/nasil/neden, que/quand/pourquoi/comment) so
+# distinct intents like "Wat is Ramadan?" vs "Wanneer is Ramadan?" never collide.
+_CACHE_FILLER_WORDS = {
+    # TR
+    "bir", "acaba", "lutfen", "kisaca", "bana", "bize", "hakkinda", "konusunda",
+    # NL
+    "de", "het", "een", "alstublieft", "aub", "eigenlijk", "precies", "kort", "graag",
+    # FR
+    "le", "la", "les", "l", "un", "une", "des", "du", "svp", "brièvement", "brievement", "exactement",
+}
+
 
 def _normalize_for_search(text: str) -> str:
     if not text:
@@ -33,6 +46,17 @@ def _normalize_for_search(text: str) -> str:
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     return text
+
+
+def build_cache_signature(question: str) -> str:
+    """Soru metnini tutarli onbellek eslesmesi icin normalize eder (soru niyetini korur)."""
+    norm = _normalize_for_search(question)
+    norm = norm.replace("'", " ").replace("’", " ").replace("-", " ")
+    raw_words = re.findall(r"[a-z0-9]+", norm)
+    kept = [w for w in raw_words if w not in _CACHE_FILLER_WORDS]
+    if not kept:
+        kept = raw_words
+    return " ".join(kept).strip()
 
 
 def _extract_query_tokens(query_text: str) -> list[str]:
@@ -67,6 +91,7 @@ def _compute_lexical_score(tokens: list[str], content: str, page_label: str = ""
         if tok in norm_label:
             matched += 0.25
     return min(matched / len(tokens), 1.0)
+
 
 def clean_filename_to_title(filename: str) -> str:
     """Ham dosya adini okunakli bir eser basligina cevirir."""
@@ -140,6 +165,11 @@ def init_db() -> None:
             source_path TEXT DEFAULT '',
             status TEXT DEFAULT 'ready',
             total_chunks INTEGER DEFAULT 0,
+            display_title TEXT DEFAULT '',
+            author_org TEXT DEFAULT '',
+            pub_year TEXT DEFAULT '',
+            source_type TEXT DEFAULT 'institution',
+            source_url TEXT DEFAULT '',
             FOREIGN KEY (section_id) REFERENCES sections(id) ON DELETE CASCADE
         );
         """
@@ -170,6 +200,7 @@ def init_db() -> None:
     _ensure_column(cur, "documents", "author_org", "TEXT DEFAULT ''")
     _ensure_column(cur, "documents", "pub_year", "TEXT DEFAULT ''")
     _ensure_column(cur, "documents", "source_type", "TEXT DEFAULT 'institution'")
+    _ensure_column(cur, "documents", "source_url", "TEXT DEFAULT ''")
     _ensure_column(cur, "chunks", "chunk_index", "INTEGER DEFAULT 0")
 
     cur.execute(
@@ -224,6 +255,40 @@ def init_db() -> None:
         "fixed_academic_refs_fr",
     ):
         _ensure_column(cur, "faq_cards", _col, "TEXT DEFAULT '[]'")
+
+    # Tutarli serbest soru-cevap onbellegi
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS qa_cache (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            normalized_question TEXT NOT NULL,
+            original_question TEXT NOT NULL,
+            lang TEXT NOT NULL,
+            section_id INTEGER NOT NULL DEFAULT 0,
+            answer_mode TEXT NOT NULL,
+            archive_version INTEGER NOT NULL DEFAULT 1,
+            answer TEXT NOT NULL,
+            sources_json TEXT DEFAULT '[]',
+            academic_refs_json TEXT DEFAULT '[]',
+            evidence_level TEXT DEFAULT 'none',
+            scope TEXT DEFAULT 'global',
+            used_general_knowledge INTEGER DEFAULT 0,
+            hit_count INTEGER DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_qa_cache_lookup
+        ON qa_cache (normalized_question, lang, section_id, answer_mode, archive_version);
+        """
+    )
+
+    ver_row = cur.execute("SELECT value FROM settings WHERE key = 'archive_version'").fetchone()
+    if not ver_row:
+        cur.execute("INSERT INTO settings (key, value) VALUES ('archive_version', '1')")
 
     seeded = cur.execute("SELECT value FROM settings WHERE key = 'seeded'").fetchone()
     if not seeded:
@@ -326,7 +391,7 @@ def init_db() -> None:
     conn.close()
 
 
-# ---------------- UYGULAMA AYARLARI ----------------
+# ---------------- UYGULAMA AYARLARI VE ARŞİV SÜRÜMÜ ----------------
 
 def get_setting(key: str, default: str = "") -> str:
     conn = get_connection()
@@ -345,6 +410,32 @@ def set_setting(key: str, value: str) -> None:
     )
     conn.commit()
     conn.close()
+
+
+def get_archive_version() -> int:
+    raw = get_setting("archive_version", "1")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
+def bump_archive_version() -> int:
+    """Yeni kaynak yuklendiginde, silindiginde veya kunyesi degistiginde arsiv surumunu artirir."""
+    conn = get_connection()
+    row = conn.execute("SELECT value FROM settings WHERE key = 'archive_version'").fetchone()
+    try:
+        curr = max(1, int(row["value"])) if row and row["value"] else 1
+    except ValueError:
+        curr = 1
+    nxt = curr + 1
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('archive_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (str(nxt),),
+    )
+    conn.commit()
+    conn.close()
+    return nxt
 
 
 # ---------------- BÖLÜM İŞLEMLERİ ----------------
@@ -423,6 +514,7 @@ def delete_section(section_id: int) -> None:
     conn.execute("DELETE FROM sections WHERE id = ?", (section_id,))
     conn.commit()
     conn.close()
+    bump_archive_version()
 
 
 # ---------------- KAYNAK VE VEKTÖR İŞLEMLERİ ----------------
@@ -583,6 +675,7 @@ def mark_document_ready(document_id: int, total_chunks: int | None = None) -> No
     )
     conn.commit()
     conn.close()
+    bump_archive_version()
 
 
 def add_document_with_chunks(
@@ -627,6 +720,7 @@ def add_document_with_chunks(
 
     conn.commit()
     conn.close()
+    bump_archive_version()
     return doc_id
 
 
@@ -662,12 +756,16 @@ def update_document_metadata(
     author_org: str = "",
     pub_year: str = "",
     source_type: str = "institution",
+    source_url: str = "",
 ) -> None:
+    clean_url = (source_url or "").strip()
+    if clean_url and not re.match(r"^https?://", clean_url, re.IGNORECASE):
+        clean_url = "https://" + clean_url
     conn = get_connection()
     conn.execute(
         """
         UPDATE documents
-        SET display_title = ?, author_org = ?, pub_year = ?, source_type = ?
+        SET display_title = ?, author_org = ?, pub_year = ?, source_type = ?, source_url = ?
         WHERE id = ?
         """,
         (
@@ -675,11 +773,13 @@ def update_document_metadata(
             author_org.strip(),
             pub_year.strip(),
             source_type.strip() or "institution",
+            clean_url,
             doc_id,
         ),
     )
     conn.commit()
     conn.close()
+    bump_archive_version()
 
 
 def delete_document(doc_id: int) -> None:
@@ -687,6 +787,7 @@ def delete_document(doc_id: int) -> None:
     conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
     conn.commit()
     conn.close()
+    bump_archive_version()
 
 
 def count_total_chunks() -> int:
@@ -707,7 +808,7 @@ def search_similar_chunks(
         rows = conn.execute(
             """
             SELECT c.id AS chunk_id, c.content, c.page_label, c.embedding, c.section_id,
-                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type,
+                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type, d.source_url,
                    s.name_tr AS section_name_tr, s.name_nl AS section_name_nl, s.name_fr AS section_name_fr
             FROM chunks c
             JOIN documents d ON c.document_id = d.id
@@ -720,7 +821,7 @@ def search_similar_chunks(
         rows = conn.execute(
             """
             SELECT c.id AS chunk_id, c.content, c.page_label, c.embedding, c.section_id,
-                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type,
+                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type, d.source_url,
                    s.name_tr AS section_name_tr, s.name_nl AS section_name_nl, s.name_fr AS section_name_fr
             FROM chunks c
             JOIN documents d ON c.document_id = d.id
@@ -768,6 +869,7 @@ def search_similar_chunks(
                 "author_org": r["author_org"] or "",
                 "pub_year": r["pub_year"] or "",
                 "source_type": r["source_type"] or "institution",
+                "source_url": r["source_url"] or "",
                 "section_name_tr": r["section_name_tr"],
                 "section_name_nl": r["section_name_nl"],
                 "section_name_fr": r["section_name_fr"],
@@ -797,7 +899,7 @@ def search_chunks_lexical(
         rows = conn.execute(
             """
             SELECT c.id AS chunk_id, c.content, c.page_label, c.section_id,
-                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type,
+                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type, d.source_url,
                    s.name_tr AS section_name_tr, s.name_nl AS section_name_nl, s.name_fr AS section_name_fr
             FROM chunks c
             JOIN documents d ON c.document_id = d.id
@@ -810,7 +912,7 @@ def search_chunks_lexical(
         rows = conn.execute(
             """
             SELECT c.id AS chunk_id, c.content, c.page_label, c.section_id,
-                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type,
+                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type, d.source_url,
                    s.name_tr AS section_name_tr, s.name_nl AS section_name_nl, s.name_fr AS section_name_fr
             FROM chunks c
             JOIN documents d ON c.document_id = d.id
@@ -845,6 +947,7 @@ def search_chunks_lexical(
                 "author_org": r["author_org"] or "",
                 "pub_year": r["pub_year"] or "",
                 "source_type": r["source_type"] or "institution",
+                "source_url": r["source_url"] or "",
                 "section_name_tr": r["section_name_tr"],
                 "section_name_nl": r["section_name_nl"],
                 "section_name_fr": r["section_name_fr"],
@@ -853,6 +956,190 @@ def search_chunks_lexical(
             }
         )
     return results
+
+
+# ---------------- TUTARLI SORU-CEVAP ÖNBELLEĞİ (QA CACHE) ----------------
+
+def find_qa_cache(
+    question: str,
+    lang: str,
+    section_id: int | None,
+    answer_mode: str,
+) -> dict[str, Any] | None:
+    sig = build_cache_signature(question)
+    if not sig:
+        return None
+    sec_key = int(section_id) if section_id is not None else 0
+    arch_ver = get_archive_version()
+
+    conn = get_connection()
+    row = conn.execute(
+        """
+        SELECT * FROM qa_cache
+        WHERE normalized_question = ?
+          AND lang = ?
+          AND section_id = ?
+          AND answer_mode = ?
+          AND archive_version = ?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (sig, lang, sec_key, answer_mode, arch_ver),
+    ).fetchone()
+
+    if row:
+        conn.execute(
+            "UPDATE qa_cache SET hit_count = hit_count + 1, updated_at = ? WHERE id = ?",
+            (datetime.now().strftime("%Y-%m-%d %H:%M"), row["id"]),
+        )
+        conn.commit()
+        data = dict(row)
+        conn.close()
+        return {
+            "found": True,
+            "language": data["lang"],
+            "answer": data["answer"],
+            "sources": json.loads(data["sources_json"] or "[]"),
+            "academic_references": json.loads(data["academic_refs_json"] or "[]"),
+            "evidence_level": data["evidence_level"] or "none",
+            "scope": data["scope"] or "global",
+            "answer_mode": data["answer_mode"],
+            "used_general_knowledge": bool(data["used_general_knowledge"]),
+            "from_qa_cache": True,
+            "cache_id": data["id"],
+        }
+
+    conn.close()
+    return None
+
+
+def save_qa_cache(
+    question: str,
+    lang: str,
+    section_id: int | None,
+    answer_mode: str,
+    result: dict[str, Any],
+) -> None:
+    if not result.get("found") or not (result.get("answer") or "").strip():
+        return
+    sig = build_cache_signature(question)
+    if not sig:
+        return
+    sec_key = int(section_id) if section_id is not None else 0
+    arch_ver = get_archive_version()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    sources_json = json.dumps(result.get("sources") or [], ensure_ascii=False)
+    arefs_json = json.dumps(result.get("academic_references") or [], ensure_ascii=False)
+
+    conn = get_connection()
+    existing = conn.execute(
+        """
+        SELECT id FROM qa_cache
+        WHERE normalized_question = ?
+          AND lang = ?
+          AND section_id = ?
+          AND answer_mode = ?
+          AND archive_version = ?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (sig, lang, sec_key, answer_mode, arch_ver),
+    ).fetchone()
+
+    if existing:
+        conn.execute(
+            """
+            UPDATE qa_cache
+            SET original_question = ?,
+                answer = ?,
+                sources_json = ?,
+                academic_refs_json = ?,
+                evidence_level = ?,
+                scope = ?,
+                used_general_knowledge = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                question.strip(),
+                result["answer"].strip(),
+                sources_json,
+                arefs_json,
+                result.get("evidence_level") or "none",
+                result.get("scope") or "global",
+                1 if result.get("used_general_knowledge") else 0,
+                now_str,
+                existing["id"],
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO qa_cache (
+                normalized_question, original_question, lang, section_id,
+                answer_mode, archive_version, answer, sources_json, academic_refs_json,
+                evidence_level, scope, used_general_knowledge, hit_count, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                sig,
+                question.strip(),
+                lang,
+                sec_key,
+                answer_mode,
+                arch_ver,
+                result["answer"].strip(),
+                sources_json,
+                arefs_json,
+                result.get("evidence_level") or "none",
+                result.get("scope") or "global",
+                1 if result.get("used_general_knowledge") else 0,
+                now_str,
+                now_str,
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+
+def get_qa_cache_entries(limit: int = 50, only_current_version: bool = True) -> list[dict[str, Any]]:
+    conn = get_connection()
+    if only_current_version:
+        arch_ver = get_archive_version()
+        rows = conn.execute(
+            """
+            SELECT * FROM qa_cache
+            WHERE archive_version = ?
+            ORDER BY hit_count DESC, updated_at DESC, id DESC
+            LIMIT ?
+            """,
+            (arch_ver, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT * FROM qa_cache
+            ORDER BY hit_count DESC, updated_at DESC, id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def delete_qa_cache_entry(entry_id: int) -> None:
+    conn = get_connection()
+    conn.execute("DELETE FROM qa_cache WHERE id = ?", (entry_id,))
+    conn.commit()
+    conn.close()
+
+
+def clear_qa_cache() -> None:
+    conn = get_connection()
+    conn.execute("DELETE FROM qa_cache")
+    conn.commit()
+    conn.close()
 
 
 # ---------------- SIK SORULAN KARTLAR (FAQ) ----------------
@@ -882,6 +1169,66 @@ def get_faq_card(card_id: int) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM faq_cards WHERE id = ?", (card_id,)).fetchone()
     conn.close()
     return dict(row) if row else None
+
+
+def find_matching_approved_faq(
+    question: str,
+    lang: str,
+    section_id: int | None = None,
+) -> dict[str, Any] | None:
+    """Kullanicinin sorusu onaylanmis bir FAQ kartiyla birebir eslesiyorsa o onayli cevabi dondurur."""
+    if lang not in ("tr", "nl", "fr"):
+        return None
+    q_sig = build_cache_signature(question)
+    if not q_sig:
+        return None
+
+    cards = get_faq_cards(section_id=section_id) if section_id is not None else get_faq_cards()
+    if section_id is not None:
+        # Once secili bolum, sonra diger bolumler
+        all_cards = get_faq_cards()
+        seen_ids = {c["id"] for c in cards}
+        cards = cards + [c for c in all_cards if c["id"] not in seen_ids]
+
+    for card in cards:
+        fixed_ans = (card.get(f"fixed_answer_{lang}") or "").strip()
+        if not fixed_ans:
+            continue
+        title_sig = build_cache_signature(card.get(f"title_{lang}") or "")
+        quest_sig = build_cache_signature(card.get(f"question_{lang}") or "")
+        if q_sig in (title_sig, quest_sig):
+            try:
+                fixed_sources = json.loads(card.get(f"fixed_sources_{lang}") or "[]")
+            except Exception:
+                fixed_sources = []
+            try:
+                fixed_arefs = json.loads(card.get(f"fixed_academic_refs_{lang}") or "[]")
+            except Exception:
+                fixed_arefs = []
+
+            if fixed_sources and fixed_arefs:
+                ev = "hybrid_verified"
+            elif fixed_sources:
+                ev = "archive_verified"
+            elif fixed_arefs:
+                ev = "academic_general"
+            else:
+                ev = "archive_verified"
+
+            return {
+                "found": True,
+                "language": lang,
+                "answer": fixed_ans,
+                "sources": fixed_sources,
+                "academic_references": fixed_arefs,
+                "evidence_level": ev,
+                "scope": "approved_faq",
+                "answer_mode": "approved_faq",
+                "used_general_knowledge": bool(fixed_arefs),
+                "from_approved_faq": True,
+                "faq_card_id": card["id"],
+            }
+    return None
 
 
 def create_faq_card(
@@ -922,6 +1269,68 @@ def create_faq_card(
     card_id = cur.lastrowid
     conn.commit()
     conn.close()
+    return card_id
+
+
+def set_faq_fixed_citations(
+    card_id: int,
+    lang: str,
+    sources: list[dict[str, Any]],
+    academic_refs: list[dict[str, Any]],
+) -> None:
+    if lang not in ("tr", "nl", "fr"):
+        return
+    conn = get_connection()
+    conn.execute(
+        f"""
+        UPDATE faq_cards
+        SET fixed_sources_{lang} = ?,
+            fixed_academic_refs_{lang} = ?
+        WHERE id = ?
+        """,
+        (
+            json.dumps(sources or [], ensure_ascii=False),
+            json.dumps(academic_refs or [], ensure_ascii=False),
+            card_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def promote_qa_cache_to_faq(entry_id: int, section_id: int) -> int | None:
+    """Onbellekteki bir soru-cevabi kaynakcalariyla birlikte onayli FAQ kartina donusturur."""
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM qa_cache WHERE id = ?", (entry_id,)).fetchone()
+    conn.close()
+    if not row:
+        return None
+    entry = dict(row)
+    lang = entry["lang"] if entry["lang"] in ("tr", "nl", "fr") else "nl"
+    q_text = entry["original_question"].strip()
+    ans_text = entry["answer"].strip()
+
+    kwargs = {
+        "title_tr": q_text,
+        "title_nl": q_text,
+        "title_fr": q_text,
+        "question_tr": q_text,
+        "question_nl": q_text,
+        "question_fr": q_text,
+        "fixed_answer_tr": ans_text if lang == "tr" else "",
+        "fixed_answer_nl": ans_text if lang == "nl" else "",
+        "fixed_answer_fr": ans_text if lang == "fr" else "",
+    }
+    card_id = create_faq_card(section_id=section_id, **kwargs)
+    try:
+        srcs = json.loads(entry.get("sources_json") or "[]")
+    except Exception:
+        srcs = []
+    try:
+        arefs = json.loads(entry.get("academic_refs_json") or "[]")
+    except Exception:
+        arefs = []
+    set_faq_fixed_citations(card_id, lang, srcs, arefs)
     return card_id
 
 

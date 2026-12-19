@@ -68,6 +68,16 @@ def _compute_lexical_score(tokens: list[str], content: str, page_label: str = ""
             matched += 0.25
     return min(matched / len(tokens), 1.0)
 
+def clean_filename_to_title(filename: str) -> str:
+    """Ham dosya adini okunakli bir eser basligina cevirir."""
+    if not filename:
+        return ""
+    base = os.path.splitext(os.path.basename(filename))[0]
+    cleaned = re.sub(r"[_\-]+", " ", base)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or filename
+
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_DIR = os.path.join(BASE_DIR, "data")
 DB_PATH = os.path.join(DB_DIR, "app.db")
@@ -156,6 +166,10 @@ def init_db() -> None:
     _ensure_column(cur, "documents", "source_path", "TEXT DEFAULT ''")
     _ensure_column(cur, "documents", "status", "TEXT DEFAULT 'ready'")
     _ensure_column(cur, "documents", "total_chunks", "INTEGER DEFAULT 0")
+    _ensure_column(cur, "documents", "display_title", "TEXT DEFAULT ''")
+    _ensure_column(cur, "documents", "author_org", "TEXT DEFAULT ''")
+    _ensure_column(cur, "documents", "pub_year", "TEXT DEFAULT ''")
+    _ensure_column(cur, "documents", "source_type", "TEXT DEFAULT 'institution'")
     _ensure_column(cur, "chunks", "chunk_index", "INTEGER DEFAULT 0")
 
     cur.execute(
@@ -183,10 +197,33 @@ def init_db() -> None:
             cached_sources_tr TEXT DEFAULT '[]',
             cached_sources_nl TEXT DEFAULT '[]',
             cached_sources_fr TEXT DEFAULT '[]',
+            fixed_sources_tr TEXT DEFAULT '[]',
+            fixed_sources_nl TEXT DEFAULT '[]',
+            fixed_sources_fr TEXT DEFAULT '[]',
+            cached_academic_refs_tr TEXT DEFAULT '[]',
+            cached_academic_refs_nl TEXT DEFAULT '[]',
+            cached_academic_refs_fr TEXT DEFAULT '[]',
+            fixed_academic_refs_tr TEXT DEFAULT '[]',
+            fixed_academic_refs_nl TEXT DEFAULT '[]',
+            fixed_academic_refs_fr TEXT DEFAULT '[]',
             FOREIGN KEY (section_id) REFERENCES sections(id) ON DELETE CASCADE
         );
         """
     )
+
+    # Eski veritabanlari icin FAQ kaynakca kolon gecisi (veri kaybi olmaz)
+    for _col in (
+        "fixed_sources_tr",
+        "fixed_sources_nl",
+        "fixed_sources_fr",
+        "cached_academic_refs_tr",
+        "cached_academic_refs_nl",
+        "cached_academic_refs_fr",
+        "fixed_academic_refs_tr",
+        "fixed_academic_refs_nl",
+        "fixed_academic_refs_fr",
+    ):
+        _ensure_column(cur, "faq_cards", _col, "TEXT DEFAULT '[]'")
 
     seeded = cur.execute("SELECT value FROM settings WHERE key = 'seeded'").fetchone()
     if not seeded:
@@ -619,6 +656,32 @@ def get_documents(section_id: int | None = None) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def update_document_metadata(
+    doc_id: int,
+    display_title: str = "",
+    author_org: str = "",
+    pub_year: str = "",
+    source_type: str = "institution",
+) -> None:
+    conn = get_connection()
+    conn.execute(
+        """
+        UPDATE documents
+        SET display_title = ?, author_org = ?, pub_year = ?, source_type = ?
+        WHERE id = ?
+        """,
+        (
+            display_title.strip(),
+            author_org.strip(),
+            pub_year.strip(),
+            source_type.strip() or "institution",
+            doc_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
 def delete_document(doc_id: int) -> None:
     conn = get_connection()
     conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
@@ -644,7 +707,7 @@ def search_similar_chunks(
         rows = conn.execute(
             """
             SELECT c.id AS chunk_id, c.content, c.page_label, c.embedding, c.section_id,
-                   d.filename,
+                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type,
                    s.name_tr AS section_name_tr, s.name_nl AS section_name_nl, s.name_fr AS section_name_fr
             FROM chunks c
             JOIN documents d ON c.document_id = d.id
@@ -657,7 +720,7 @@ def search_similar_chunks(
         rows = conn.execute(
             """
             SELECT c.id AS chunk_id, c.content, c.page_label, c.embedding, c.section_id,
-                   d.filename,
+                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type,
                    s.name_tr AS section_name_tr, s.name_nl AS section_name_nl, s.name_fr AS section_name_fr
             FROM chunks c
             JOIN documents d ON c.document_id = d.id
@@ -701,6 +764,10 @@ def search_similar_chunks(
                 "page_label": r["page_label"],
                 "section_id": r["section_id"],
                 "filename": r["filename"],
+                "display_title": r["display_title"] or "",
+                "author_org": r["author_org"] or "",
+                "pub_year": r["pub_year"] or "",
+                "source_type": r["source_type"] or "institution",
                 "section_name_tr": r["section_name_tr"],
                 "section_name_nl": r["section_name_nl"],
                 "section_name_fr": r["section_name_fr"],
@@ -730,7 +797,7 @@ def search_chunks_lexical(
         rows = conn.execute(
             """
             SELECT c.id AS chunk_id, c.content, c.page_label, c.section_id,
-                   d.filename,
+                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type,
                    s.name_tr AS section_name_tr, s.name_nl AS section_name_nl, s.name_fr AS section_name_fr
             FROM chunks c
             JOIN documents d ON c.document_id = d.id
@@ -743,7 +810,7 @@ def search_chunks_lexical(
         rows = conn.execute(
             """
             SELECT c.id AS chunk_id, c.content, c.page_label, c.section_id,
-                   d.filename,
+                   d.filename, d.display_title, d.author_org, d.pub_year, d.source_type,
                    s.name_tr AS section_name_tr, s.name_nl AS section_name_nl, s.name_fr AS section_name_fr
             FROM chunks c
             JOIN documents d ON c.document_id = d.id
@@ -774,6 +841,10 @@ def search_chunks_lexical(
                 "page_label": r["page_label"],
                 "section_id": r["section_id"],
                 "filename": r["filename"],
+                "display_title": r["display_title"] or "",
+                "author_org": r["author_org"] or "",
+                "pub_year": r["pub_year"] or "",
+                "source_type": r["source_type"] or "institution",
                 "section_name_tr": r["section_name_tr"],
                 "section_name_nl": r["section_name_nl"],
                 "section_name_fr": r["section_name_fr"],
@@ -895,13 +966,30 @@ def update_faq_card(
     conn.close()
 
 
-def save_faq_cache(card_id: int, lang: str, answer: str, sources: list[dict[str, Any]]) -> None:
+def save_faq_cache(
+    card_id: int,
+    lang: str,
+    answer: str,
+    sources: list[dict[str, Any]],
+    academic_refs: list[dict[str, Any]] | None = None,
+) -> None:
     if lang not in ("tr", "nl", "fr"):
         return
     conn = get_connection()
     conn.execute(
-        f"UPDATE faq_cards SET cached_answer_{lang} = ?, cached_sources_{lang} = ? WHERE id = ?",
-        (answer.strip(), json.dumps(sources, ensure_ascii=False), card_id),
+        f"""
+        UPDATE faq_cards
+        SET cached_answer_{lang} = ?,
+            cached_sources_{lang} = ?,
+            cached_academic_refs_{lang} = ?
+        WHERE id = ?
+        """,
+        (
+            answer.strip(),
+            json.dumps(sources or [], ensure_ascii=False),
+            json.dumps(academic_refs or [], ensure_ascii=False),
+            card_id,
+        ),
     )
     conn.commit()
     conn.close()
@@ -911,11 +999,29 @@ def approve_faq_cache(card_id: int, lang: str) -> None:
     if lang not in ("tr", "nl", "fr"):
         return
     conn = get_connection()
-    row = conn.execute(f"SELECT cached_answer_{lang} AS ans FROM faq_cards WHERE id = ?", (card_id,)).fetchone()
+    row = conn.execute(
+        f"""
+        SELECT cached_answer_{lang} AS ans,
+               cached_sources_{lang} AS srcs,
+               cached_academic_refs_{lang} AS arefs
+        FROM faq_cards
+        WHERE id = ?
+        """,
+        (card_id,),
+    ).fetchone()
     if row and row["ans"]:
         conn.execute(
-            f"UPDATE faq_cards SET fixed_answer_{lang} = ?, cached_answer_{lang} = '', cached_sources_{lang} = '[]' WHERE id = ?",
-            (row["ans"], card_id),
+            f"""
+            UPDATE faq_cards
+            SET fixed_answer_{lang} = ?,
+                fixed_sources_{lang} = ?,
+                fixed_academic_refs_{lang} = ?,
+                cached_answer_{lang} = '',
+                cached_sources_{lang} = '[]',
+                cached_academic_refs_{lang} = '[]'
+            WHERE id = ?
+            """,
+            (row["ans"], row["srcs"] or "[]", row["arefs"] or "[]", card_id),
         )
     conn.commit()
     conn.close()
@@ -928,7 +1034,8 @@ def clear_faq_cache(card_id: int | None = None) -> None:
             """
             UPDATE faq_cards
             SET cached_answer_tr = '', cached_answer_nl = '', cached_answer_fr = '',
-                cached_sources_tr = '[]', cached_sources_nl = '[]', cached_sources_fr = '[]'
+                cached_sources_tr = '[]', cached_sources_nl = '[]', cached_sources_fr = '[]',
+                cached_academic_refs_tr = '[]', cached_academic_refs_nl = '[]', cached_academic_refs_fr = '[]'
             WHERE id = ?
             """,
             (card_id,),
@@ -938,7 +1045,8 @@ def clear_faq_cache(card_id: int | None = None) -> None:
             """
             UPDATE faq_cards
             SET cached_answer_tr = '', cached_answer_nl = '', cached_answer_fr = '',
-                cached_sources_tr = '[]', cached_sources_nl = '[]', cached_sources_fr = '[]'
+                cached_sources_tr = '[]', cached_sources_nl = '[]', cached_sources_fr = '[]',
+                cached_academic_refs_tr = '[]', cached_academic_refs_nl = '[]', cached_academic_refs_fr = '[]'
             """
         )
     conn.commit()

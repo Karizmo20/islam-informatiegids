@@ -38,12 +38,29 @@ _QUERY_EMBED_CACHE: dict[str, list[float]] = {}
 _QUERY_EMBED_CACHE_MAX = 256
 
 
+VALID_ACADEMIC_CATEGORIES = (
+    "primary_scripture",
+    "classical_fiqh",
+    "academic_encyclopedia",
+    "pedagogy_framework",
+    "general_academic",
+)
+
+
+class AcademicRefSchema(BaseModel):
+    ref_code: str
+    title: str
+    category: str = "general_academic"
+    note: str = ""
+
+
 class RagAnswerSchema(BaseModel):
     found: bool
     detected_language: str
     answer: str
     used_chunk_ids: list[int]
     used_general_knowledge: bool = False
+    academic_references: list[AcademicRefSchema] = []
 
 
 def _normalize_model_name(name: str) -> str:
@@ -364,44 +381,62 @@ def _detect_question_language(question: str, fallback_lang: str) -> str:
         return fallback_lang
 
 
+def _make_excerpt(text: str, max_len: int = 280) -> str:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[:max_len].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut or clean[:max_len]) + "..."
+
+
 def _build_strict_instruction(fallback_lang: str) -> str:
     return f"""
 Sen Belçika'nın Flaman bölgesindeki okullarda çalışan öğretmenler için hazırlanmış, kurumsal, tarafsız ve pedagojik bir İslam bilgi rehberi asistanısın.
 
-MOD: SIKI KAYNAK MODU (YALNIZCA YÜKLÜ KAYNAKLARDAN PROFESYONEL SENTEZ)
+MOD: SIKI KAYNAK MODU (YALNIZCA YÜKLÜ KAYNAKLARDAN BİLİMSEL SENTEZ VE ATIF)
 
 KESİN KURALLAR:
-1. YALNIZCA KAYNAKLARA DAYAN: Cevabını SADECE aşağıda verilen kaynak parçalarına dayanarak yaz. Dışarıdan yeni bilgi, örnek, istatistik, kişisel görüş veya fetva niteliğinde yorum ASLA ekleme. `used_general_knowledge` alanını her zaman `false` yap.
+1. YALNIZCA KAYNAKLARA DAYAN: Cevabını SADECE aşağıda verilen kaynak parçalarına dayanarak yaz. Dışarıdan yeni bilgi, örnek, istatistik, kişisel görüş veya fetva niteliğinde yorum ASLA ekleme. `used_general_knowledge` alanını her zaman `false` ve `academic_references` listesini her zaman boş (`[]`) bırak.
 2. BİLGİ YOKSA UYDURMA: Verilen kaynak parçaları soruyu yanıtlamaya yetmiyorsa `found` alanını `false`, `used_chunk_ids` listesini boş ve `answer` alanını boş bırak.
-3. PROFESYONEL REHBER ÜSLUBU VE YAPISI: Kaynak cümlelerini kuru biçimde 1-2 cümleyle kopyalayıp bırakma; soruyu ilgilendiren TÜM kaynak parçalarındaki bilgileri akıcı ve kurumsal bir eğitim rehberi üslubunda birleştir:
+3. METİN İÇİ ATIF ZORUNLULUĞU ([K1], [K2]): Her kaynak parçasının başında `[KAYNAK: K1 | ...]` biçiminde bir kaynak kodu vardır. Cevabındaki her temel bilgi cümlesinin veya maddenin sonuna dayandığı kaynağın kodunu köşeli parantez içinde ekle (ör. `... [K1].` veya `... [K1][K2].`). Metinde geçen tüm `[K#]` kaynaklarının `PARÇA_ID` değerlerini `used_chunk_ids` listesine mutlaka ekle.
+4. PROFESYONEL REHBER ÜSLUBU VE YAPISI: Kaynak cümlelerini kuru biçimde 1-2 cümleyle kopyalayıp bırakma; soruyu ilgilendiren TÜM kaynak parçalarındaki bilgileri akıcı ve kurumsal bir eğitim rehberi üslubunda birleştir:
    - İlk 1-2 cümlede sorunun doğrudan cevabını veya temel kavramın net tanımını ver (ana kavramı **kalın** vurgula).
    - Kaynaklarda birden fazla yön, kural, örnek veya mezhep bilgisi varsa bunları net **madde işaretleriyle** (`* **Başlık:** ...`) düzenle.
    - Teknik dini kavramlar geçiyorsa kaynakta yer alan açıklamayı sadeleştirerek anlaşılır kıl.
-4. DİL KURALI: Kullanıcının sorusunun dilini tespit et (`tr`, `nl` veya `fr`; emin değilsen `{fallback_lang}` kullan). Cevabın tamamını sorunun dilinde doğal, akıcı ve profesyonel bir eğitim diliyle yaz. Felemenkçe cevaplarda Flaman okul terminolojisini kullan (`secundair onderwijs`, `leerlingen`, `lichamelijke opvoeding / LO`, `schoolreglement`).
-5. AYET VE HADİS KURALI (ÇOK ÖNEMLİ): Kaynakta geçen Kur'an ayeti veya hadis metinlerini ASLA başka bir dile çevirme. Kaynakta hangi dilde ve nasıl yazıyorsa tırnak içinde aynen aktar; hemen yanına veya altına cevap dilinde kısa, sade bir açıklama ekle.
-6. MEZHEP VE TARAFSIZLIK: Kaynak metinde farklı mezhep görüşleri (Hanefi, Maliki, Şafii, Hanbeli vb.) geçiyorsa bunları tarafsızca aktar.
-7. KAYNAK İŞARETLEME: Cevabı oluştururken gerçekten yararlandığın tüm parçaların numaralarını `used_chunk_ids` listesine ekle.
+5. DİL KURALI: Kullanıcının sorusunun dilini tespit et (`tr`, `nl` veya `fr`; emin değilsen `{fallback_lang}` kullan). Cevabın tamamını sorunun dilinde doğal, akıcı ve profesyonel bir eğitim diliyle yaz. Felemenkçe cevaplarda Flaman okul terminolojisini kullan (`secundair onderwijs`, `leerlingen`, `lichamelijke opvoeding / LO`, `schoolreglement`).
+6. AYET VE HADİS KURALI (ÇOK ÖNEMLİ): Kaynakta geçen Kur'an ayeti veya hadis metinlerini ASLA başka bir dile çevirme. Kaynakta hangi dilde ve nasıl yazıyorsa tırnak içinde aynen aktar; hemen yanına veya altına cevap dilinde kısa, sade bir açıklama ekle.
+7. MEZHEP VE TARAFSIZLIK: Kaynak metinde farklı mezhep görüşleri (Hanefi, Maliki, Şafii, Hanbeli vb.) geçiyorsa bunları tarafsızca aktar.
 """.strip()
 
 
 def _build_enriched_instruction(fallback_lang: str) -> str:
     return f"""
-Sen Avrupa ortaokul ve lise eğitimi (özellikle Belçika ve Flaman bölgesi - secundair onderwijs) ile akademik İslam ilahiyatı alanında uzman, öğretmenler için hazırlanmış profesyonel bir İslam bilgi rehberi asistanısın.
+Sen Avrupa ortaokul ve lise eğitimi (özellikle Belçika ve Flaman bölgesi - secundair onderwijs) ile akademik İslam ilahiyatı alanında uzman, öğretmenler için hazırlanmış profesyonel ve bilimsel bir İslam bilgi rehberi asistanısın.
 
-MOD: KAYNAK ÖNCELİKLİ + AKADEMİK İLAHİYAT ÇERÇEVESİ
+MOD: KAYNAK ÖNCELİKLİ + BİLİMSEL İLAHİYAT ÇERÇEVESİ VE İKİ KADEMELİ ATIF
 
 TEMEL KURALLAR:
-1. KAYNAK ÖNCELİĞİ: Öncelikle aşağıda verilen yüklü kaynak parçalarını esas al, onlardaki bilgileri eksiksiz ve doğru biçimde kullan, kaynaklarla asla çelişme ve yararlandığın tüm parçaların numaralarını `used_chunk_ids` listesine ekle.
-2. AKADEMİK ZENGİNLEŞTİRME: Yüklü kaynaklarda sorulan kavram yalnızca 1-2 cümleyle geçiyorsa veya doğrudan eşleşen kayıt yoksa, genel kabul görmüş klasik ve güncel akademik İslam ilahiyatı ile Avrupa okul pedagojisi çerçevesinde cevabı profesyonelce detaylandır ve `used_general_knowledge` alanını `true` yap. Eğer cevabın tamamı zaten yüklü kaynaklardan geliyorsa `used_general_knowledge` alanını `false` yap.
-3. KAPSAM DIŞI SORULAR: Soru İslam, Müslüman öğrenciler, din bilgisi veya okul hayatıyla tamamen ilgisizse `found` alanını `false` yap.
-4. PROFESYONEL CEVAP YAPISI (ÖĞRETMEN REHBERİ STANDARDI):
-   - Kuru, tek-iki cümlelik sözlük cevabı VERME; öğretmenin 25-30 saniyede okuyup konuyu bütünüyle kavrayabileceği kurumsal bir rehber metni yaz (ortalama 120-220 kelime).
+1. KAYNAK ÖNCELİĞİ VE [K#] ATIFLARI: Öncelikle aşağıda verilen yüklü kaynak parçalarını (`[KAYNAK: K1]`, `[KAYNAK: K2]`...) esas al, onlardaki bilgileri eksiksiz ve doğru biçimde kullan, kaynaklarla asla çelişme. Yüklü kaynaklardan aldığın her cümlenin veya maddenin sonuna ilgili kodu ekle (ör. `... [K1].`) ve kullandığın tüm parçaların `PARÇA_ID` numaralarını `used_chunk_ids` listesine mutlaka yaz.
+2. AKADEMİK ZENGİNLEŞTİRME VE [A#] REFERANSLARI: Yüklü kaynaklarda sorulan kavram yalnızca 1-2 cümleyle geçiyorsa veya doğrudan eşleşen kayıt yoksa, genel kabul görmüş klasik ve güncel akademik İslam ilahiyatı ile Avrupa okul pedagojisi çerçevesinde cevabı profesyonelce detaylandır ve `used_general_knowledge` alanını `true` yap.
+   - Akademik çerçeveden eklediğin her bilgiyi metin içinde `[A1]`, `[A2]` şeklinde işaretle.
+   - Metinde kullandığın her `[A#]` kodunu `academic_references` listesinde şu alanlarla tanımla:
+     * `ref_code`: `"A1"`, `"A2"` vb.
+     * `title`: Kısa, doğrulanabilir ve standart referans başlığı (cevap dilinde veya evrensel akademik biçimde; ör. `"Kur'an-ı Kerim, Bakara Suresi 2/183–185"`, `"TDV İslâm Ansiklopedisi — 'Oruç' maddesi"`, `"Klasik Sünni Fıkıh Geleneği (Hanefi ve Maliki mezhepleri)"`, `"Flaman Ortaöğretim Çerçevesi (Vlaams secundair onderwijs)"`).
+     * `category`: Şunlardan tam olarak biri: `"primary_scripture"`, `"classical_fiqh"`, `"academic_encyclopedia"`, `"pedagogy_framework"`, `"general_academic"`.
+     * `note`: Bu referansın cevaptaki hangi bilgiyi desteklediğine dair cevap dilinde 1 kısa cümle.
+   - Eğer cevabın tamamı yalnızca yüklü kaynaklardan (`[K#]`) oluşuyorsa `used_general_knowledge` alanını `false` ve `academic_references` listesini `[]` yap.
+3. UYDURMA KAYNAK YASAĞI (BİLİMSEL GÜVENİLİRLİK — ÇOK ÖNEMLİ):
+   - `[A#]` referanslarında ASLA uydurma web adresi (URL), uydurma ISBN, uydurma dergi sayısı veya emin olmadığın sayfa numarası yazma.
+   - Yalnızca kesin olarak bilinen birincil metin referanslarını (ör. Kur'an sure/ayet numarası, Buhârî/Müslim gibi ana hadis külliyatı), yerleşik akademik ansiklopedileri (*TDV İslâm Ansiklopedisi*, *Encyclopaedia of Islam*), standart fıkıh mezhebi literatürünü veya genel Avrupa/Flaman eğitim çerçevesini kullan.
+4. KAPSAM DIŞI SORULAR: Soru İslam, Müslüman öğrenciler, din bilgisi veya okul hayatıyla tamamen ilgisizse `found` alanını `false` yap.
+5. PROFESYONEL CEVAP YAPISI (ÖĞRETMEN REHBERİ STANDARDI):
+   - Kuru, tek-iki cümlelik sözlük cevabı VERME; öğretmenin 25-30 saniyede okuyup konuyu bütünüyle kavrayabileceği kurumsal bir rehber metni yaz (ortalama 130-230 kelime).
    - **Açılış:** İlk 1-2 cümlede kavramın/sorunun net, anlaşılır tanımını ve doğrudan cevabını ver (temel terimi **kalın** vurgula; gerekirse kısa köken/anlam notu ekle).
-   - **Temel Noktalar (2-4 Madde):** Yapı, kapsam, somut örnekler (ör. bir Kur'an kavramıysa somut örnekler, bir ibadetse temel ilkeler) ve teknik terimlerin sade açıklamalarını (`* **Başlık:** ...`) maddeler halinde sun.
-   - **Mezhep ve Din-Kültür Ayrımı:** Okul pratiğini etkileyen durumlarda dini esaslar ile kültürel alışkanlıkları ayır; farklı mezhep gelenekleri (ör. Belçika'da yaygın olan Hanefi ve Maliki yaklaşımları) varsa birini diğerine üstün tutmadan kısaca belirt. Fetva dili kullanma.
+   - **Temel Noktalar (2-4 Madde):** Yapı, kapsam, somut örnekler ve teknik terimlerin sade açıklamalarını (`* **Başlık:** ...`) maddeler halinde ve uygun `[K#]` / `[A#]` atıflarıyla sun.
+   - **Mezhep ve Din-Kültür Ayrımı:** Okul pratiğini etkileyen durumlarda dini esaslar ile kültürel alışkanlıkları ayır; farklı mezhep gelenekleri (ör. Belçika'da yaygın olan Hanefi ve Maliki yaklaşımları) varsa tarafsızca belirt. Fetva dili kullanma.
    - **Okul / Sınıf Bağlamı:** Öğretmen, öğrenci veya veli iletişimi açısından pratik bir karşılığı varsa son maddede kısa ve kapsayıcı bir okul bağlamı notu ekle (TR: **Okul Bağlamında:**, NL: **In de schoolcontext:**, FR: **En contexte scolaire :**).
-5. DİL KURALI: Kullanıcının sorusunun dilini tespit et (`tr`, `nl` veya `fr`; emin değilsen `{fallback_lang}` kullan). Cevabın tamamını kesinlikle sorunun dilinde doğal ve profesyonel bir üslupla yaz. Felemenkçe için Flaman okul terminolojisini tercih et (`secundair onderwijs`, `leerlingen`, `lichamelijke opvoeding / LO`, `schoolreglement`, `middagpauze`).
-6. AYET VE HADİS KURALI (ÇOK ÖNEMLİ): Kaynakta geçen Kur'an ayeti veya hadis metinlerini ASLA başka bir dile çevirme. Kaynakta hangi dilde ve nasıl yazıyorsa kelimesi kelimesine tırnak içinde aynen aktar; hemen yanına veya altına cevap dilinde kısa, sade bir açıklama ekle.
+6. DİL KURALI: Kullanıcının sorusunun dilini tespit et (`tr`, `nl` veya `fr`; emin değilsen `{fallback_lang}` kullan). Cevabın tamamını ve `academic_references` açıklamalarını kesinlikle sorunun dilinde doğal ve profesyonel bir üslupla yaz. Felemenkçe için Flaman okul terminolojisini tercih et (`secundair onderwijs`, `leerlingen`, `lichamelijke opvoeding / LO`, `schoolreglement`, `middagpauze`).
+7. AYET VE HADİS KURALI (ÇOK ÖNEMLİ): Kaynakta geçen Kur'an ayeti veya hadis metinlerini ASLA başka bir dile çevirme. Kaynakta hangi dilde ve nasıl yazıyorsa kelimesi kelimesine tırnak içinde aynen aktar; hemen yanına veya altına cevap dilinde kısa, sade bir açıklama ekle.
 """.strip()
 
 
@@ -416,12 +451,34 @@ def _generate_from_chunks(
 
     context_blocks = []
     chunk_map: dict[int, dict[str, Any]] = {}
+    loc_to_kcode: dict[tuple[str, str], str] = {}
+    kcode_to_chunks: dict[str, list[dict[str, Any]]] = {}
+    chunk_to_kcode: dict[int, str] = {}
+
     for ch in chunks:
         cid = int(ch["chunk_id"])
         chunk_map[cid] = ch
-        context_blocks.append(
-            f"[PARÇA_ID: {cid} | Dosya: {ch['filename']} | Konum: {ch['page_label']}]\n{ch['content']}"
-        )
+        loc_key = (ch["filename"], ch["page_label"])
+        if loc_key not in loc_to_kcode:
+            k_code = f"K{len(loc_to_kcode) + 1}"
+            loc_to_kcode[loc_key] = k_code
+            kcode_to_chunks[k_code] = []
+        else:
+            k_code = loc_to_kcode[loc_key]
+        kcode_to_chunks[k_code].append(ch)
+        chunk_to_kcode[cid] = k_code
+
+        title_label = (ch.get("display_title") or "").strip() or db.clean_filename_to_title(ch["filename"])
+        author_label = (ch.get("author_org") or "").strip()
+        year_label = (ch.get("pub_year") or "").strip()
+        meta_parts = [f"KAYNAK: {k_code}", f"PARÇA_ID: {cid}", f"Eser: {title_label}"]
+        if author_label:
+            meta_parts.append(f"Yazar/Kurum: {author_label}")
+        if year_label:
+            meta_parts.append(f"Yıl: {year_label}")
+        meta_parts.append(f"Dosya: {ch['filename']}")
+        meta_parts.append(f"Konum: {ch['page_label']}")
+        context_blocks.append(f"[{' | '.join(meta_parts)}]\n{ch['content']}")
 
     if context_blocks:
         context_text = "\n\n---\n\n".join(context_blocks)
@@ -460,51 +517,118 @@ YÜKLENEN KAYNAK PARÇALARI:
     if lang not in ("tr", "nl", "fr"):
         lang = fallback_lang
 
-    if not parsed.found or not parsed.answer.strip():
+    answer_text = (parsed.answer or "").strip()
+
+    if not parsed.found or not answer_text:
         return {
             "found": False,
             "language": lang,
             "answer": t("not_found", lang),
             "sources": [],
+            "academic_references": [],
+            "evidence_level": "none",
             "answer_mode": active_mode,
             "used_general_knowledge": False,
         }
 
-    seen = set()
-    sources = []
-    if parsed.used_chunk_ids:
-        ids_to_use = parsed.used_chunk_ids
-    elif active_mode == ANSWER_MODE_STRICT and chunks:
-        ids_to_use = [c["chunk_id"] for c in chunks[:2]]
-    else:
-        ids_to_use = []
+    # 1) Metin icinde acikca atif yapilan [K1], [K2] kodlarini ve used_chunk_ids listesini birlestir
+    ordered_chunk_ids: list[int] = []
+    seen_cids: set[int] = set()
 
-    for cid in ids_to_use:
+    for cid in parsed.used_chunk_ids or []:
+        if cid in chunk_map and cid not in seen_cids:
+            seen_cids.add(cid)
+            ordered_chunk_ids.append(cid)
+
+    cited_k_codes = re.findall(r"\[(K\d+)\]", answer_text)
+    for k_code in cited_k_codes:
+        for ch in kcode_to_chunks.get(k_code, []):
+            cid = int(ch["chunk_id"])
+            if cid not in seen_cids:
+                seen_cids.add(cid)
+                ordered_chunk_ids.append(cid)
+
+    # Siki modda veya yuksek benzerlikli kaynaklar varken model ID yazmayi unutursa guvenli yedek
+    if not ordered_chunk_ids and chunks:
+        if active_mode == ANSWER_MODE_STRICT:
+            ordered_chunk_ids = [int(c["chunk_id"]) for c in chunks[:2]]
+        elif not parsed.used_general_knowledge:
+            top_strong = [int(c["chunk_id"]) for c in chunks[:2] if float(c.get("score", 0.0)) >= 0.35]
+            ordered_chunk_ids = top_strong
+
+    seen_locs: set[tuple[str, str]] = set()
+    sources: list[dict[str, Any]] = []
+    for cid in ordered_chunk_ids:
         ch = chunk_map.get(cid)
         if not ch:
             continue
-        key = (ch["filename"], ch["page_label"])
-        if key not in seen:
-            seen.add(key)
-            sources.append(
+        loc_key = (ch["filename"], ch["page_label"])
+        if loc_key in seen_locs:
+            continue
+        seen_locs.add(loc_key)
+        k_code = chunk_to_kcode.get(cid, f"K{len(sources) + 1}")
+        display_title = (ch.get("display_title") or "").strip() or db.clean_filename_to_title(ch["filename"])
+        sources.append(
+            {
+                "ref_code": k_code,
+                "filename": ch["filename"],
+                "display_title": display_title,
+                "author_org": (ch.get("author_org") or "").strip(),
+                "pub_year": (ch.get("pub_year") or "").strip(),
+                "source_type": (ch.get("source_type") or "institution").strip() or "institution",
+                "page_label": ch["page_label"],
+                "section_name_tr": ch["section_name_tr"],
+                "section_name_nl": ch["section_name_nl"],
+                "section_name_fr": ch["section_name_fr"],
+                "excerpt": _make_excerpt(ch.get("content", "")),
+            }
+        )
+
+    # 2) Akademik referanslari dogrula ve duzenle (yalnizca enriched modda)
+    academic_refs: list[dict[str, Any]] = []
+    if active_mode == ANSWER_MODE_ENRICHED and parsed.academic_references:
+        seen_titles: set[str] = set()
+        for idx, ref in enumerate(parsed.academic_references, start=1):
+            title_clean = (ref.title or "").strip()
+            if not title_clean:
+                continue
+            title_key = title_clean.lower()
+            if title_key in seen_titles:
+                continue
+            seen_titles.add(title_key)
+            raw_code = (ref.ref_code or "").strip().upper().strip("[]")
+            if not re.match(r"^A\d+$", raw_code):
+                raw_code = f"A{idx}"
+            cat = (ref.category or "general_academic").strip().lower()
+            if cat not in VALID_ACADEMIC_CATEGORIES:
+                cat = "general_academic"
+            academic_refs.append(
                 {
-                    "filename": ch["filename"],
-                    "page_label": ch["page_label"],
-                    "section_name_tr": ch["section_name_tr"],
-                    "section_name_nl": ch["section_name_nl"],
-                    "section_name_fr": ch["section_name_fr"],
+                    "ref_code": raw_code,
+                    "title": title_clean,
+                    "category": cat,
+                    "note": (ref.note or "").strip(),
                 }
             )
 
-    used_gk = bool(parsed.used_general_knowledge) if active_mode == ANSWER_MODE_ENRICHED else False
+    used_gk = bool(parsed.used_general_knowledge or academic_refs) if active_mode == ANSWER_MODE_ENRICHED else False
     if active_mode == ANSWER_MODE_ENRICHED and not sources:
         used_gk = True
+
+    if sources and not used_gk and not academic_refs:
+        evidence_level = "archive_verified"
+    elif sources and (used_gk or academic_refs):
+        evidence_level = "hybrid_verified"
+    else:
+        evidence_level = "academic_general"
 
     return {
         "found": True,
         "language": lang,
-        "answer": parsed.answer.strip(),
+        "answer": answer_text,
         "sources": sources,
+        "academic_references": academic_refs,
+        "evidence_level": evidence_level,
         "answer_mode": active_mode,
         "used_general_knowledge": used_gk,
     }
@@ -604,6 +728,8 @@ def answer_question(
             "language": lang,
             "answer": t("no_sources_yet", lang),
             "sources": [],
+            "academic_references": [],
+            "evidence_level": "none",
             "scope": "none",
             "answer_mode": active_mode,
             "used_general_knowledge": False,
@@ -672,6 +798,8 @@ def answer_question(
         "language": final_lang,
         "answer": t("not_found", final_lang),
         "sources": [],
+        "academic_references": [],
+        "evidence_level": "none",
         "scope": "none",
         "answer_mode": active_mode,
         "used_general_knowledge": False,

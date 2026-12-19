@@ -1,3 +1,4 @@
+import html
 import json
 import os
 
@@ -9,7 +10,7 @@ import database as db
 import document_parser as parser
 import folder_sync as fsync
 import rag_engine as rag
-from translations import DOC_LANGUAGES, LANGUAGES, format_page_label, t
+from translations import DOC_LANGUAGES, LANGUAGES, SOURCE_TYPE_KEYS, format_page_label, t
 
 ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 load_dotenv(ENV_PATH, override=True)
@@ -159,6 +160,61 @@ st.markdown(
         font-weight: 600;
         margin-bottom: 8px;
     }
+    .source-card {
+        background-color: #f8fafc;
+        border-left: 3px solid #0d9488;
+        padding: 8px 12px;
+        border-radius: 6px;
+        margin: 6px 0;
+        font-size: 0.9em;
+        color: #1e293b;
+    }
+    .academic-ref-card {
+        background-color: #f8fafc;
+        border-left: 3px solid #2563eb;
+        padding: 8px 12px;
+        border-radius: 6px;
+        margin: 6px 0;
+        font-size: 0.9em;
+        color: #1e293b;
+    }
+    .ref-code-k {
+        display: inline-block;
+        background-color: #ccfbf1;
+        color: #115e59;
+        font-weight: 700;
+        font-size: 0.82em;
+        padding: 1px 7px;
+        border-radius: 4px;
+        margin-right: 6px;
+    }
+    .ref-code-a {
+        display: inline-block;
+        background-color: #dbeafe;
+        color: #1e40af;
+        font-weight: 700;
+        font-size: 0.82em;
+        padding: 1px 7px;
+        border-radius: 4px;
+        margin-right: 6px;
+    }
+    .ref-meta-pill {
+        display: inline-block;
+        background-color: #e2e8f0;
+        color: #334155;
+        font-size: 0.78em;
+        padding: 1px 7px;
+        border-radius: 999px;
+        margin-left: 6px;
+    }
+    .methodology-note {
+        background-color: #f1f5f9;
+        color: #475569;
+        border-radius: 6px;
+        padding: 8px 12px;
+        font-size: 0.83em;
+        margin-top: 10px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -181,38 +237,194 @@ def get_localized(obj: dict, prefix: str, lang: str) -> str:
     return obj.get(f"{prefix}_{lang}") or obj.get(f"{prefix}_tr") or ""
 
 
-def render_sources(sources: list[dict], display_lang: str) -> None:
-    if not sources:
+def _safe_json_list(raw_val: str | list | None) -> list:
+    if isinstance(raw_val, list):
+        return raw_val
+    if not raw_val:
+        return []
+    try:
+        parsed = json.loads(raw_val)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def _format_source_citation_parts(src: dict, display_lang: str, idx: int) -> dict[str, str]:
+    ref_code = (src.get("ref_code") or f"K{idx}").strip()
+    title = (src.get("display_title") or "").strip() or db.clean_filename_to_title(src.get("filename", ""))
+    author = (src.get("author_org") or "").strip()
+    year = (src.get("pub_year") or "").strip()
+    src_type_key = (src.get("source_type") or "institution").strip()
+    src_type_label = t(f"src_type_{src_type_key}", display_lang)
+    sec_name = get_localized(src, "section_name", display_lang)
+    loc_text = format_page_label(src.get("page_label", ""), display_lang)
+    excerpt = (src.get("excerpt") or "").strip()
+
+    bib_pieces: list[str] = []
+    if author:
+        bib_pieces.append(f"{author} ({year})" if year else author)
+    elif year:
+        bib_pieces.append(f"({year})")
+    bib_pieces.append(title)
+    if loc_text:
+        bib_pieces.append(loc_text)
+    plain_line = f"[{ref_code}] " + " — ".join(bib_pieces)
+    if sec_name:
+        plain_line += f" ({sec_name})"
+
+    return {
+        "ref_code": ref_code,
+        "title": title,
+        "author": author,
+        "year": year,
+        "src_type_label": src_type_label,
+        "sec_name": sec_name,
+        "loc_text": loc_text,
+        "excerpt": excerpt,
+        "plain_line": plain_line,
+    }
+
+
+def _build_copyable_bibliography(
+    sources: list[dict],
+    academic_refs: list[dict],
+    display_lang: str,
+) -> str:
+    lines: list[str] = []
+    if sources:
+        lines.append(t("uploaded_sources_heading", display_lang) + ":")
+        for idx, src in enumerate(sources, start=1):
+            parts = _format_source_citation_parts(src, display_lang, idx)
+            lines.append("- " + parts["plain_line"])
+    if academic_refs:
+        if lines:
+            lines.append("")
+        lines.append(t("academic_refs_heading", display_lang) + ":")
+        for idx, ref in enumerate(academic_refs, start=1):
+            code = (ref.get("ref_code") or f"A{idx}").strip()
+            title = (ref.get("title") or "").strip()
+            cat_key = (ref.get("category") or "general_academic").strip()
+            cat_lbl = t(f"ref_cat_{cat_key}", display_lang)
+            note = (ref.get("note") or "").strip()
+            entry = f"- [{code}] {title} ({cat_lbl})"
+            if note:
+                entry += f" — {note}"
+            lines.append(entry)
+    return "\n".join(lines).strip()
+
+
+def render_citations_panel(
+    sources: list[dict] | None,
+    academic_refs: list[dict] | None,
+    evidence_level: str | None,
+    display_lang: str,
+) -> None:
+    sources = sources or []
+    academic_refs = academic_refs or []
+
+    if not evidence_level:
+        if sources and academic_refs:
+            evidence_level = "hybrid_verified"
+        elif sources:
+            evidence_level = "archive_verified"
+        elif academic_refs:
+            evidence_level = "academic_general"
+        else:
+            evidence_level = "none"
+
+    if not sources and not academic_refs and evidence_level == "none":
         return
-    st.markdown(f"**{t('sources_heading', display_lang)}:**")
-    pills_html = ""
-    for src in sources:
-        sec_name = get_localized(src, "section_name", display_lang)
-        loc_text = format_page_label(src["page_label"], display_lang)
-        pills_html += (
-            f'<span class="source-pill">📄 {src["filename"]} '
-            f'&nbsp;|&nbsp; 📁 {sec_name} &nbsp;|&nbsp; 📍 {loc_text}</span>'
+
+    st.divider()
+    st.markdown(f"**📚 {t('references_section_title', display_lang)}**")
+
+    if sources:
+        st.caption(f"🏛️ {t('uploaded_sources_heading', display_lang)}")
+        for idx, src in enumerate(sources, start=1):
+            p = _format_source_citation_parts(src, display_lang, idx)
+            author_html = ""
+            if p["author"] and p["year"]:
+                author_html = f'{html.escape(p["author"])} ({html.escape(p["year"])}) · '
+            elif p["author"]:
+                author_html = f'{html.escape(p["author"])} · '
+            elif p["year"]:
+                author_html = f'({html.escape(p["year"])}) · '
+
+            loc_html = f' · 📍 {html.escape(p["loc_text"])}' if p["loc_text"] else ""
+            sec_html = f' · 📁 {html.escape(p["sec_name"])}' if p["sec_name"] else ""
+            card_html = (
+                f'<div class="source-card">'
+                f'<span class="ref-code-k">{html.escape(p["ref_code"])}</span>'
+                f'{author_html}<strong><em>{html.escape(p["title"])}</em></strong>'
+                f'{loc_html}{sec_html}'
+                f'<span class="ref-meta-pill">{html.escape(p["src_type_label"])}</span>'
+                f'</div>'
+            )
+            st.markdown(card_html, unsafe_allow_html=True)
+            if p["excerpt"]:
+                with st.expander(f'🔎 [{p["ref_code"]}] {t("view_excerpt_label", display_lang)}', expanded=False):
+                    st.markdown(f'> "{p["excerpt"]}"')
+                    if src.get("filename"):
+                        st.caption(f'📄 {src["filename"]}  |  📍 {p["loc_text"]}')
+
+    if academic_refs:
+        st.caption(f"🎓 {t('academic_refs_heading', display_lang)}")
+        for idx, ref in enumerate(academic_refs, start=1):
+            code = (ref.get("ref_code") or f"A{idx}").strip()
+            title = (ref.get("title") or "").strip()
+            cat_key = (ref.get("category") or "general_academic").strip()
+            cat_lbl = t(f"ref_cat_{cat_key}", display_lang)
+            note = (ref.get("note") or "").strip()
+            note_html = f'<br><span style="color:#475569;font-size:0.92em;">{html.escape(note)}</span>' if note else ""
+            ref_html = (
+                f'<div class="academic-ref-card">'
+                f'<span class="ref-code-a">{html.escape(code)}</span>'
+                f'<strong>{html.escape(title)}</strong>'
+                f'<span class="ref-meta-pill">{html.escape(cat_lbl)}</span>'
+                f'{note_html}'
+                f'</div>'
+            )
+            st.markdown(ref_html, unsafe_allow_html=True)
+
+    copy_text = _build_copyable_bibliography(sources, academic_refs, display_lang)
+    if copy_text:
+        with st.expander(f'📋 {t("copy_citation_label", display_lang)}', expanded=False):
+            st.code(copy_text, language=None)
+
+    note_key_map = {
+        "archive_verified": "methodology_note_archive",
+        "hybrid_verified": "methodology_note_hybrid",
+        "academic_general": "methodology_note_academic",
+    }
+    note_key = note_key_map.get(evidence_level)
+    if note_key:
+        st.markdown(
+            f'<div class="methodology-note">ℹ️ {html.escape(t(note_key, display_lang))}</div>',
+            unsafe_allow_html=True,
         )
-    st.markdown(pills_html, unsafe_allow_html=True)
+
+
+def render_sources(sources: list[dict], display_lang: str) -> None:
+    render_citations_panel(sources, [], None, display_lang)
 
 
 def render_answer_badge(result: dict, display_lang: str) -> None:
     if not result.get("found"):
         return
-    if result.get("used_general_knowledge"):
-        if result.get("sources"):
-            st.markdown(
-                f'<span class="badge-enriched">🎓 {t("badge_enriched", display_lang)}</span>',
-                unsafe_allow_html=True,
-            )
-        else:
-            st.markdown(
-                f'<span class="badge-ai">🎓 {t("badge_academic_only", display_lang)}</span>',
-                unsafe_allow_html=True,
-            )
+    ev = result.get("evidence_level")
+    if ev == "archive_verified" or (not ev and not result.get("used_general_knowledge")):
+        st.markdown(
+            f'<span class="badge-approved">🏛️ {t("badge_archive_verified", display_lang)}</span>',
+            unsafe_allow_html=True,
+        )
+    elif ev == "hybrid_verified" or (not ev and result.get("used_general_knowledge") and result.get("sources")):
+        st.markdown(
+            f'<span class="badge-enriched">🎓 {t("badge_hybrid_verified", display_lang)}</span>',
+            unsafe_allow_html=True,
+        )
     else:
         st.markdown(
-            f'<span class="badge-approved">📚 {t("badge_strict", display_lang)}</span>',
+            f'<span class="badge-ai">🎓 {t("badge_academic_general", display_lang)}</span>',
             unsafe_allow_html=True,
         )
 
@@ -283,7 +495,12 @@ def render_home_page() -> None:
                     render_answer_badge(result, result["language"])
                     st.markdown(result["answer"])
                     if result["found"]:
-                        render_sources(result["sources"], result["language"])
+                        render_citations_panel(
+                            result.get("sources"),
+                            result.get("academic_references"),
+                            result.get("evidence_level"),
+                            result["language"],
+                        )
             except Exception as exc:
                 st.error(f"{t('error_prefix', lang)}: {exc}")
 
@@ -361,30 +578,46 @@ def render_section_page() -> None:
             if selected_card and selected_card["section_id"] == sec_id:
                 card_title = get_localized(selected_card, "title", lang)
                 fixed_ans = (selected_card.get(f"fixed_answer_{lang}") or "").strip()
+                fixed_sources = _safe_json_list(selected_card.get(f"fixed_sources_{lang}"))
+                fixed_arefs = _safe_json_list(selected_card.get(f"fixed_academic_refs_{lang}"))
                 cached_ans = (selected_card.get(f"cached_answer_{lang}") or "").strip()
-                cached_sources = json.loads(selected_card.get(f"cached_sources_{lang}") or "[]")
+                cached_sources = _safe_json_list(selected_card.get(f"cached_sources_{lang}"))
+                cached_arefs = _safe_json_list(selected_card.get(f"cached_academic_refs_{lang}"))
 
                 with st.container(border=True):
                     st.markdown(f"#### 📌 {card_title}")
                     if fixed_ans:
                         st.markdown(f'<span class="badge-approved">✓ {t("badge_approved", lang)}</span>', unsafe_allow_html=True)
                         st.markdown(fixed_ans)
+                        if fixed_sources or fixed_arefs:
+                            render_citations_panel(fixed_sources, fixed_arefs, None, lang)
                     elif cached_ans:
                         st.markdown(f'<span class="badge-ai">⚡ {t("badge_cached", lang)}</span>', unsafe_allow_html=True)
                         st.markdown(cached_ans)
-                        render_sources(cached_sources, lang)
+                        render_citations_panel(cached_sources, cached_arefs, None, lang)
                     else:
                         card_question = get_localized(selected_card, "question", lang) or card_title
                         with st.spinner(t("searching", lang)):
                             try:
                                 res = rag.answer_question(card_question, ui_lang=lang, section_id=sec_id)
                                 if res["found"]:
-                                    db.save_faq_cache(selected_card["id"], lang, res["answer"], res["sources"])
-                                    st.markdown(f'<span class="badge-ai">⚡ {t("badge_live", lang)}</span>', unsafe_allow_html=True)
+                                    db.save_faq_cache(
+                                        selected_card["id"],
+                                        lang,
+                                        res["answer"],
+                                        res.get("sources", []),
+                                        res.get("academic_references", []),
+                                    )
+                                    render_answer_badge(res, lang)
                                     if res.get("scope") == "global_fallback":
                                         st.info(t("fallback_notice", lang))
                                     st.markdown(res["answer"])
-                                    render_sources(res["sources"], lang)
+                                    render_citations_panel(
+                                        res.get("sources"),
+                                        res.get("academic_references"),
+                                        res.get("evidence_level"),
+                                        lang,
+                                    )
                                 else:
                                     st.warning(res["answer"])
                             except Exception as exc:
@@ -413,7 +646,12 @@ def render_section_page() -> None:
                     render_answer_badge(res, ans_lang)
                     st.markdown(res["answer"])
                     if res["found"]:
-                        render_sources(res["sources"], ans_lang)
+                        render_citations_panel(
+                            res.get("sources"),
+                            res.get("academic_references"),
+                            res.get("evidence_level"),
+                            ans_lang,
+                        )
             except Exception as exc:
                 st.error(f"{t('error_prefix', lang)}: {exc}")
 
@@ -1052,7 +1290,25 @@ def render_admin_page() -> None:
                             if is_ready
                             else f"⏳ {t('doc_status_partial', lang)} ({d['chunk_count']}/{d.get('total_chunks') or '?'})"
                         )
-                        st.markdown(f"**📄 {d['filename']}**  &nbsp; `{status_txt}`")
+                        disp_title = (d.get("display_title") or "").strip()
+                        author_org = (d.get("author_org") or "").strip()
+                        pub_year = (d.get("pub_year") or "").strip()
+                        src_type_key = (d.get("source_type") or "institution").strip()
+                        if src_type_key not in SOURCE_TYPE_KEYS:
+                            src_type_key = "institution"
+                        src_type_lbl = t(f"src_type_{src_type_key}", lang)
+
+                        header_title = disp_title if disp_title else d["filename"]
+                        st.markdown(f"**📄 {header_title}**  &nbsp; `{status_txt}`")
+                        meta_line = []
+                        if disp_title and disp_title != d["filename"]:
+                            meta_line.append(f"📎 {d['filename']}")
+                        if author_org:
+                            meta_line.append(f"✍️ {author_org}")
+                        if pub_year:
+                            meta_line.append(f"📅 {pub_year}")
+                        meta_line.append(f"🏷️ {src_type_lbl}")
+                        st.caption("  •  ".join(meta_line))
                         st.caption(
                             f"📁 {sec_label}  •  🌐 {lang_label}  •  "
                             f"🧩 {d['chunk_count']} parça  •  🕒 {d['uploaded_at']}"
@@ -1061,6 +1317,37 @@ def render_admin_page() -> None:
                         if st.button(t("delete_btn", lang), key=f"del_doc_{d['id']}", use_container_width=True):
                             db.delete_document(d["id"])
                             st.success(t("deleted_success", lang))
+                            st.rerun()
+
+                    with st.expander(f"🏷️ {t('edit_metadata_btn', lang)}", expanded=False):
+                        with st.form(f"meta_doc_form_{d['id']}"):
+                            mc1, mc2 = st.columns(2)
+                            with mc1:
+                                m_title = st.text_input(
+                                    t("meta_title_label", lang),
+                                    value=disp_title or db.clean_filename_to_title(d["filename"]),
+                                )
+                                m_author = st.text_input(
+                                    t("meta_author_label", lang),
+                                    value=author_org,
+                                    placeholder="Örn: Diyanet İşleri Başkanlığı / KU Leuven",
+                                )
+                            with mc2:
+                                m_year = st.text_input(
+                                    t("meta_year_label", lang),
+                                    value=pub_year,
+                                    placeholder="Örn: 2024",
+                                )
+                                m_type = st.selectbox(
+                                    t("meta_type_label", lang),
+                                    options=list(SOURCE_TYPE_KEYS),
+                                    index=list(SOURCE_TYPE_KEYS).index(src_type_key),
+                                    format_func=lambda k: t(f"src_type_{k}", lang),
+                                )
+                            save_meta_btn = st.form_submit_button(t("save_btn", lang), type="primary")
+                        if save_meta_btn:
+                            db.update_document_metadata(d["id"], m_title, m_author, m_year, m_type)
+                            st.success(t("meta_saved", lang))
                             st.rerun()
 
     # --- TAB 2: BÖLÜM YÖNETİMİ ---
@@ -1177,7 +1464,12 @@ def render_admin_page() -> None:
                 for code, lang_name in LANGUAGES.items():
                     cached_val = (card.get(f"cached_answer_{code}") or "").strip()
                     if cached_val:
-                        st.info(f"**AI Önbellek Cevabı ({lang_name}):**\n\n{cached_val}")
+                        c_srcs = _safe_json_list(card.get(f"cached_sources_{code}"))
+                        c_arefs = _safe_json_list(card.get(f"cached_academic_refs_{code}"))
+                        st.info(
+                            f"**AI Önbellek Cevabı ({lang_name}):** "
+                            f"(🏛️ {len(c_srcs)} kurum kaynağı · 🎓 {len(c_arefs)} akademik referans — onaylayınca korunur)\n\n{cached_val}"
+                        )
                         if st.button(
                             f"✅ {t('approve_cache_btn', lang)} ({lang_name})",
                             key=f"approve_{card['id']}_{code}",
@@ -1264,7 +1556,7 @@ def render_admin_page() -> None:
             if IS_CLOUD_ENV:
                 st.caption(
                     "Bulutta kalıcı olması için yerel uygulamadan güncel `app.db` yükleyebilir "
-                    "veya Streamlit Secrets'a `ANSWER_MODE = "" + chosen_mode + ""` ekleyebilirsiniz."
+                    f'veya Streamlit Secrets\'a `ANSWER_MODE = "{chosen_mode}"` ekleyebilirsiniz.'
                 )
 
         st.divider()

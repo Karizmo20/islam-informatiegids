@@ -1,10 +1,72 @@
 import json
 import os
+import re
 import sqlite3
+import unicodedata
 from datetime import datetime
 from typing import Any
 
 import numpy as np
+
+_SEARCH_STOPWORDS = {
+    # TR
+    "nedir", "nasil", "neden", "nicin", "kac", "kim", "nerede", "hangi", "ne", "mi", "mu", "mı", "mü",
+    "ile", "veya", "icin", "olan", "olarak", "gibi", "daha", "cok", "bir", "bu", "su", "o", "ve", "da", "de",
+    "hakkinda", "konusunda", "bilgi", "ver", "acikla", "anlat",
+    # NL
+    "wat", "wie", "waar", "wanneer", "waarom", "hoe", "welke", "welk", "een", "het", "van", "voor", "met",
+    "zijn", "wordt", "worden", "kan", "kunnen", "mag", "mogen", "over", "naar", "uit", "bij", "aan", "ook",
+    "maar", "niet", "geen", "dan", "als", "betekent", "uitleg",
+    # FR
+    "que", "qui", "quoi", "quel", "quelle", "quels", "quelles", "comment", "pourquoi", "quand", "est",
+    "sont", "une", "des", "les", "pour", "avec", "dans", "sur", "par", "pas", "plus", "tout", "tous",
+    "peut", "peuvent", "signifie", "definition", "expliquer",
+}
+
+
+def _normalize_for_search(text: str) -> str:
+    if not text:
+        return ""
+    # Handle Turkish dotted/dotless I cleanly before NFKD
+    text = text.replace("İ", "i").replace("I", "ı").lower()
+    text = text.replace("ı", "i")
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return text
+
+
+def _extract_query_tokens(query_text: str) -> list[str]:
+    norm = _normalize_for_search(query_text)
+    raw_tokens = re.findall(r"[a-z0-9]{2,}", norm)
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        if len(tok) < 3 or tok in _SEARCH_STOPWORDS:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+    return tokens
+
+
+def _compute_lexical_score(tokens: list[str], content: str, page_label: str = "") -> float:
+    if not tokens:
+        return 0.0
+    norm_content = _normalize_for_search(content)
+    norm_label = _normalize_for_search(page_label)
+    matched = 0.0
+    for tok in tokens:
+        # Word-start match supports agglutinative suffixes (e.g., sure -> sureler, suresi)
+        matches = re.findall(rf"\b{re.escape(tok)}", norm_content)
+        if matches:
+            # Diminishing return for multiple occurrences in the same chunk
+            freq_bonus = min(len(matches), 3) / 3.0
+            matched += 0.7 + 0.3 * freq_bonus
+        elif tok in norm_content:
+            matched += 0.35
+        if tok in norm_label:
+            matched += 0.25
+    return min(matched / len(tokens), 1.0)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_DIR = os.path.join(BASE_DIR, "data")
@@ -223,6 +285,27 @@ def init_db() -> None:
 
         cur.execute("INSERT INTO settings (key, value) VALUES ('seeded', '1')")
 
+    conn.commit()
+    conn.close()
+
+
+# ---------------- UYGULAMA AYARLARI ----------------
+
+def get_setting(key: str, default: str = "") -> str:
+    conn = get_connection()
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    conn.close()
+    if row and row["value"] is not None:
+        return str(row["value"])
+    return default
+
+
+def set_setting(key: str, value: str) -> None:
+    conn = get_connection()
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
     conn.commit()
     conn.close()
 
@@ -553,7 +636,8 @@ def count_total_chunks() -> int:
 def search_similar_chunks(
     query_embedding: list[float],
     section_id: int | None = None,
-    top_k: int = 8,
+    top_k: int = 12,
+    query_text: str = "",
 ) -> list[dict[str, Any]]:
     conn = get_connection()
     if section_id is not None:
@@ -593,7 +677,18 @@ def search_similar_chunks(
     vectors = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
     norms = np.linalg.norm(vectors, axis=1)
     norms = np.where(norms == 0, 1e-10, norms)
-    scores = (vectors @ query_vec) / (norms * query_norm)
+    vec_scores = (vectors @ query_vec) / (norms * query_norm)
+
+    tokens = _extract_query_tokens(query_text) if query_text else []
+    if tokens:
+        lex_scores = np.array(
+            [_compute_lexical_score(tokens, r["content"], r["page_label"]) for r in rows],
+            dtype=np.float32,
+        )
+        # Hibrit skor: anlamsal benzerlik + anahtar kelime eslesme destegi
+        scores = np.minimum(1.0, vec_scores + 0.22 * lex_scores)
+    else:
+        scores = vec_scores
 
     top_indices = np.argsort(scores)[::-1][:top_k]
     results = []
@@ -610,6 +705,7 @@ def search_similar_chunks(
                 "section_name_nl": r["section_name_nl"],
                 "section_name_fr": r["section_name_fr"],
                 "score": float(scores[int(idx)]),
+                "vector_score": float(vec_scores[int(idx)]),
             }
         )
     return results

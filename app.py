@@ -19,7 +19,7 @@ def _load_cloud_secrets() -> bool:
     """Streamlit Community Cloud Secrets ayarlarini ortam degiskenlerine aktarir."""
     loaded = False
     try:
-        for key in ("GEMINI_API_KEY", "ADMIN_PASSWORD", "GEMINI_MODEL", "HIDE_ADMIN_PANEL"):
+        for key in ("GEMINI_API_KEY", "ADMIN_PASSWORD", "GEMINI_MODEL", "HIDE_ADMIN_PANEL", "ANSWER_MODE"):
             if key in st.secrets:
                 val = str(st.secrets[key]).strip()
                 if val:
@@ -46,7 +46,12 @@ st.set_page_config(
 )
 
 
-def save_env_settings(api_key: str, admin_password: str, gemini_model: str | None = None) -> None:
+def save_env_settings(
+    api_key: str,
+    admin_password: str,
+    gemini_model: str | None = None,
+    answer_mode: str | None = None,
+) -> None:
     clean_key = api_key.strip().replace("\n", "").replace("\r", "")
     clean_pwd = admin_password.strip().replace("\n", "").replace("\r", "")
     if gemini_model is None:
@@ -57,13 +62,19 @@ def save_env_settings(api_key: str, admin_password: str, gemini_model: str | Non
         clean_model = clean_model[len("models/") :]
     if not clean_model:
         clean_model = rag.DEFAULT_GENERATION_MODEL
+    clean_mode = (answer_mode or rag.get_answer_mode()).strip().lower()
+    if clean_mode not in rag.VALID_ANSWER_MODES:
+        clean_mode = rag.DEFAULT_ANSWER_MODE
     with open(ENV_PATH, "w", encoding="utf-8") as f:
         f.write(f"GEMINI_API_KEY={clean_key}\n")
         f.write(f"ADMIN_PASSWORD={clean_pwd}\n")
         f.write(f"GEMINI_MODEL={clean_model}\n")
+        f.write(f"ANSWER_MODE={clean_mode}\n")
     os.environ["GEMINI_API_KEY"] = clean_key
     os.environ["ADMIN_PASSWORD"] = clean_pwd
     os.environ["GEMINI_MODEL"] = clean_model
+    os.environ["ANSWER_MODE"] = clean_mode
+    db.set_setting("answer_mode", clean_mode)
     load_dotenv(ENV_PATH, override=True)
 
 
@@ -138,6 +149,16 @@ st.markdown(
         font-weight: 600;
         margin-bottom: 8px;
     }
+    .badge-enriched {
+        display: inline-block;
+        background-color: #e0f2fe;
+        color: #075985;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 0.8em;
+        font-weight: 600;
+        margin-bottom: 8px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -173,6 +194,27 @@ def render_sources(sources: list[dict], display_lang: str) -> None:
             f'&nbsp;|&nbsp; 📁 {sec_name} &nbsp;|&nbsp; 📍 {loc_text}</span>'
         )
     st.markdown(pills_html, unsafe_allow_html=True)
+
+
+def render_answer_badge(result: dict, display_lang: str) -> None:
+    if not result.get("found"):
+        return
+    if result.get("used_general_knowledge"):
+        if result.get("sources"):
+            st.markdown(
+                f'<span class="badge-enriched">🎓 {t("badge_enriched", display_lang)}</span>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                f'<span class="badge-ai">🎓 {t("badge_academic_only", display_lang)}</span>',
+                unsafe_allow_html=True,
+            )
+    else:
+        st.markdown(
+            f'<span class="badge-approved">📚 {t("badge_strict", display_lang)}</span>',
+            unsafe_allow_html=True,
+        )
 
 
 # ---------------- ÜST MENÜ VE DİL SEÇİCİ ----------------
@@ -238,6 +280,7 @@ def render_home_page() -> None:
                 result = rag.answer_question(q_text.strip(), ui_lang=lang, section_id=None)
                 st.markdown(f"#### {t('answer_heading', result['language'])}")
                 with st.container(border=True):
+                    render_answer_badge(result, result["language"])
                     st.markdown(result["answer"])
                     if result["found"]:
                         render_sources(result["sources"], result["language"])
@@ -367,6 +410,7 @@ def render_section_page() -> None:
                 with st.container(border=True):
                     if res.get("scope") == "global_fallback":
                         st.info(t("fallback_notice", ans_lang))
+                    render_answer_badge(res, ans_lang)
                     st.markdown(res["answer"])
                     if res["found"]:
                         render_sources(res["sources"], ans_lang)
@@ -1190,6 +1234,40 @@ def render_admin_page() -> None:
 
     # --- TAB 5: AYARLAR ---
     with tab5:
+        st.subheader(t("answer_mode_heading", lang))
+        current_mode = rag.get_answer_mode()
+        mode_labels = {
+            rag.ANSWER_MODE_ENRICHED: t("mode_enriched_label", lang),
+            rag.ANSWER_MODE_STRICT: t("mode_strict_label", lang),
+        }
+        with st.form("answer_mode_form"):
+            chosen_mode = st.radio(
+                "Cevap Modu",
+                options=list(rag.VALID_ANSWER_MODES),
+                index=list(rag.VALID_ANSWER_MODES).index(current_mode) if current_mode in rag.VALID_ANSWER_MODES else 0,
+                format_func=lambda m: mode_labels[m],
+                label_visibility="collapsed",
+            )
+            save_mode_btn = st.form_submit_button(t("save_btn", lang), type="primary")
+
+        if save_mode_btn:
+            db.set_setting("answer_mode", chosen_mode)
+            os.environ["ANSWER_MODE"] = chosen_mode
+            if not IS_CLOUD_ENV and os.path.exists(ENV_PATH):
+                save_env_settings(
+                    os.getenv("GEMINI_API_KEY", ""),
+                    os.getenv("ADMIN_PASSWORD", "admin123"),
+                    rag.get_generation_model(),
+                    chosen_mode,
+                )
+            st.success(t("mode_saved_notice", lang))
+            if IS_CLOUD_ENV:
+                st.caption(
+                    "Bulutta kalıcı olması için yerel uygulamadan güncel `app.db` yükleyebilir "
+                    "veya Streamlit Secrets'a `ANSWER_MODE = "" + chosen_mode + ""` ekleyebilirsiniz."
+                )
+
+        st.divider()
         st.subheader("🔑 API Anahtarı, Model ve Yönetici Şifresi")
         with st.form("settings_update_form"):
             new_api_key = st.text_input(
@@ -1205,7 +1283,7 @@ def render_admin_page() -> None:
             new_model_name = st.text_input(
                 "Gemini Model Adı",
                 value=rag.get_generation_model(),
-                help="Varsayılan: gemini-3.5-flash-lite. Google gelecekte yeni bir model önerirse buradan değiştirebilirsiniz.",
+                help="Önerilen: gemini-3.5-flash-lite (hızlı/düşük kota) veya gemini-3.5-flash / gemini-2.5-flash (daha derin üslup).",
             )
             save_set_btn = st.form_submit_button(t("save_btn", lang), type="primary")
         if save_set_btn:
@@ -1215,7 +1293,7 @@ def render_admin_page() -> None:
                     "bölümünden yapılmalıdır."
                 )
             elif new_api_key.strip() and new_admin_pwd.strip():
-                save_env_settings(new_api_key, new_admin_pwd, new_model_name)
+                save_env_settings(new_api_key, new_admin_pwd, new_model_name, rag.get_answer_mode())
                 st.success(t("saved_success", lang))
             else:
                 st.error("Alanlar boş bırakılamaz.")

@@ -22,7 +22,13 @@ FALLBACK_GENERATION_MODELS = [
     "gemini-2.5-flash",
 ]
 EMBEDDING_DIM = 768
-MIN_SIMILARITY = 0.30
+MIN_SIMILARITY = 0.26
+RETRIEVAL_TOP_K = 12
+
+ANSWER_MODE_STRICT = "strict_sources"
+ANSWER_MODE_ENRICHED = "academic_enriched"
+VALID_ANSWER_MODES = (ANSWER_MODE_ENRICHED, ANSWER_MODE_STRICT)
+DEFAULT_ANSWER_MODE = ANSWER_MODE_ENRICHED
 
 FREE_TIER_SAFE_PER_MINUTE = 90
 EMBED_BATCH_SIZE = 20
@@ -35,6 +41,7 @@ class RagAnswerSchema(BaseModel):
     detected_language: str
     answer: str
     used_chunk_ids: list[int]
+    used_general_knowledge: bool = False
 
 
 def _normalize_model_name(name: str) -> str:
@@ -51,6 +58,19 @@ def get_generation_model() -> str:
     if _ACTIVE_GENERATION_MODEL:
         return _ACTIVE_GENERATION_MODEL
     return DEFAULT_GENERATION_MODEL
+
+
+def get_answer_mode() -> str:
+    env_mode = os.getenv("ANSWER_MODE", "").strip().lower()
+    if env_mode in VALID_ANSWER_MODES:
+        return env_mode
+    try:
+        db_mode = db.get_setting("answer_mode", "").strip().lower()
+        if db_mode in VALID_ANSWER_MODES:
+            return db_mode
+    except Exception:
+        pass
+    return DEFAULT_ANSWER_MODE
 
 
 def is_api_key_configured() -> bool:
@@ -138,7 +158,6 @@ def _discover_available_flash_models(client: genai.Client) -> list[str]:
             tier = 2
         return (tier, model_name)
 
-    # Yeni sürümler üstte gelsin diye isimleri ters sırala, sonra flash önceliği uygula
     discovered.sort(reverse=True)
     discovered.sort(key=lambda x: _rank(x)[0])
     return discovered
@@ -204,7 +223,7 @@ def _generate_content_with_retry(
                         for found_model in _discover_available_flash_models(client):
                             if found_model not in tried and found_model not in candidates:
                                 candidates.append(found_model)
-                    break  # Bu model kullanılamıyor, hemen sıradaki modele geç
+                    break
 
                 is_rate_limit = ("429" in err_str) or ("RESOURCE_EXHAUSTED" in err_str)
                 is_daily_limit = ("PerDay" in err_str) or ("daily" in err_str.lower())
@@ -340,12 +359,55 @@ def _detect_question_language(question: str, fallback_lang: str) -> str:
         return fallback_lang
 
 
+def _build_strict_instruction(fallback_lang: str) -> str:
+    return f"""
+Sen Belçika'nın Flaman bölgesindeki okullarda çalışan öğretmenler için hazırlanmış, kurumsal, tarafsız ve pedagojik bir İslam bilgi rehberi asistanısın.
+
+MOD: SIKI KAYNAK MODU (YALNIZCA YÜKLÜ KAYNAKLARDAN PROFESYONEL SENTEZ)
+
+KESİN KURALLAR:
+1. YALNIZCA KAYNAKLARA DAYAN: Cevabını SADECE aşağıda verilen kaynak parçalarına dayanarak yaz. Dışarıdan yeni bilgi, örnek, istatistik, kişisel görüş veya fetva niteliğinde yorum ASLA ekleme. `used_general_knowledge` alanını her zaman `false` yap.
+2. BİLGİ YOKSA UYDURMA: Verilen kaynak parçaları soruyu yanıtlamaya yetmiyorsa `found` alanını `false`, `used_chunk_ids` listesini boş ve `answer` alanını boş bırak.
+3. PROFESYONEL REHBER ÜSLUBU VE YAPISI: Kaynak cümlelerini kuru biçimde 1-2 cümleyle kopyalayıp bırakma; soruyu ilgilendiren TÜM kaynak parçalarındaki bilgileri akıcı ve kurumsal bir eğitim rehberi üslubunda birleştir:
+   - İlk 1-2 cümlede sorunun doğrudan cevabını veya temel kavramın net tanımını ver (ana kavramı **kalın** vurgula).
+   - Kaynaklarda birden fazla yön, kural, örnek veya mezhep bilgisi varsa bunları net **madde işaretleriyle** (`* **Başlık:** ...`) düzenle.
+   - Teknik dini kavramlar geçiyorsa kaynakta yer alan açıklamayı sadeleştirerek anlaşılır kıl.
+4. DİL KURALI: Kullanıcının sorusunun dilini tespit et (`tr`, `nl` veya `fr`; emin değilsen `{fallback_lang}` kullan). Cevabın tamamını sorunun dilinde doğal, akıcı ve profesyonel bir eğitim diliyle yaz. Felemenkçe cevaplarda Flaman okul terminolojisini kullan (`secundair onderwijs`, `leerlingen`, `lichamelijke opvoeding / LO`, `schoolreglement`).
+5. AYET VE HADİS KURALI (ÇOK ÖNEMLİ): Kaynakta geçen Kur'an ayeti veya hadis metinlerini ASLA başka bir dile çevirme. Kaynakta hangi dilde ve nasıl yazıyorsa tırnak içinde aynen aktar; hemen yanına veya altına cevap dilinde kısa, sade bir açıklama ekle.
+6. MEZHEP VE TARAFSIZLIK: Kaynak metinde farklı mezhep görüşleri (Hanefi, Maliki, Şafii, Hanbeli vb.) geçiyorsa bunları tarafsızca aktar.
+7. KAYNAK İŞARETLEME: Cevabı oluştururken gerçekten yararlandığın tüm parçaların numaralarını `used_chunk_ids` listesine ekle.
+""".strip()
+
+
+def _build_enriched_instruction(fallback_lang: str) -> str:
+    return f"""
+Sen Avrupa ortaokul ve lise eğitimi (özellikle Belçika ve Flaman bölgesi - secundair onderwijs) ile akademik İslam ilahiyatı alanında uzman, öğretmenler için hazırlanmış profesyonel bir İslam bilgi rehberi asistanısın.
+
+MOD: KAYNAK ÖNCELİKLİ + AKADEMİK İLAHİYAT ÇERÇEVESİ
+
+TEMEL KURALLAR:
+1. KAYNAK ÖNCELİĞİ: Öncelikle aşağıda verilen yüklü kaynak parçalarını esas al, onlardaki bilgileri eksiksiz ve doğru biçimde kullan, kaynaklarla asla çelişme ve yararlandığın tüm parçaların numaralarını `used_chunk_ids` listesine ekle.
+2. AKADEMİK ZENGİNLEŞTİRME: Yüklü kaynaklarda sorulan kavram yalnızca 1-2 cümleyle geçiyorsa veya doğrudan eşleşen kayıt yoksa, genel kabul görmüş klasik ve güncel akademik İslam ilahiyatı ile Avrupa okul pedagojisi çerçevesinde cevabı profesyonelce detaylandır ve `used_general_knowledge` alanını `true` yap. Eğer cevabın tamamı zaten yüklü kaynaklardan geliyorsa `used_general_knowledge` alanını `false` yap.
+3. KAPSAM DIŞI SORULAR: Soru İslam, Müslüman öğrenciler, din bilgisi veya okul hayatıyla tamamen ilgisizse `found` alanını `false` yap.
+4. PROFESYONEL CEVAP YAPISI (ÖĞRETMEN REHBERİ STANDARDI):
+   - Kuru, tek-iki cümlelik sözlük cevabı VERME; öğretmenin 25-30 saniyede okuyup konuyu bütünüyle kavrayabileceği kurumsal bir rehber metni yaz (ortalama 120-220 kelime).
+   - **Açılış:** İlk 1-2 cümlede kavramın/sorunun net, anlaşılır tanımını ve doğrudan cevabını ver (temel terimi **kalın** vurgula; gerekirse kısa köken/anlam notu ekle).
+   - **Temel Noktalar (2-4 Madde):** Yapı, kapsam, somut örnekler (ör. bir Kur'an kavramıysa somut örnekler, bir ibadetse temel ilkeler) ve teknik terimlerin sade açıklamalarını (`* **Başlık:** ...`) maddeler halinde sun.
+   - **Mezhep ve Din-Kültür Ayrımı:** Okul pratiğini etkileyen durumlarda dini esaslar ile kültürel alışkanlıkları ayır; farklı mezhep gelenekleri (ör. Belçika'da yaygın olan Hanefi ve Maliki yaklaşımları) varsa birini diğerine üstün tutmadan kısaca belirt. Fetva dili kullanma.
+   - **Okul / Sınıf Bağlamı:** Öğretmen, öğrenci veya veli iletişimi açısından pratik bir karşılığı varsa son maddede kısa ve kapsayıcı bir okul bağlamı notu ekle (TR: **Okul Bağlamında:**, NL: **In de schoolcontext:**, FR: **En contexte scolaire :**).
+5. DİL KURALI: Kullanıcının sorusunun dilini tespit et (`tr`, `nl` veya `fr`; emin değilsen `{fallback_lang}` kullan). Cevabın tamamını kesinlikle sorunun dilinde doğal ve profesyonel bir üslupla yaz. Felemenkçe için Flaman okul terminolojisini tercih et (`secundair onderwijs`, `leerlingen`, `lichamelijke opvoeding / LO`, `schoolreglement`, `middagpauze`).
+6. AYET VE HADİS KURALI (ÇOK ÖNEMLİ): Kaynakta geçen Kur'an ayeti veya hadis metinlerini ASLA başka bir dile çevirme. Kaynakta hangi dilde ve nasıl yazıyorsa kelimesi kelimesine tırnak içinde aynen aktar; hemen yanına veya altına cevap dilinde kısa, sade bir açıklama ekle.
+""".strip()
+
+
 def _generate_from_chunks(
     question: str,
     chunks: list[dict[str, Any]],
     fallback_lang: str,
+    mode: str | None = None,
 ) -> dict[str, Any]:
     client = _get_client()
+    active_mode = mode if mode in VALID_ANSWER_MODES else get_answer_mode()
 
     context_blocks = []
     chunk_map: dict[int, dict[str, Any]] = {}
@@ -356,20 +418,17 @@ def _generate_from_chunks(
             f"[PARÇA_ID: {cid} | Dosya: {ch['filename']} | Konum: {ch['page_label']}]\n{ch['content']}"
         )
 
-    context_text = "\n\n---\n\n".join(context_blocks)
+    if context_blocks:
+        context_text = "\n\n---\n\n".join(context_blocks)
+    else:
+        context_text = "(Bu soru için yüklü kaynaklarda doğrudan eşleşen bir parça bulunmadı.)"
 
-    system_instruction = f"""
-Sen Belçika'nın Flaman bölgesindeki okullarda çalışan, Müslüman olmayan öğretmenler için hazırlanmış, tarafsız ve pratik bir İslam bilgi asistanısın.
-
-KESİN KURALLAR (ASLA İHLAL ETME):
-1. YALNIZCA KAYNAKLARA DAYAN: Cevabını SADECE aşağıda verilen kaynak parçalarına dayanarak yaz. Kendi genel bilgini, dışarıdan bilgiyi, kişisel görüşünü veya fetva niteliğinde yorum ASLA ekleme.
-2. BİLGİ YOKSA UYDURMA: Verilen kaynak parçaları soruyu doğrudan ve güvenilir şekilde yanıtlamaya yetmiyorsa `found` alanını `false` yap, `used_chunk_ids` listesini boş bırak ve `answer` alanını boş bırak.
-3. DİL KURALI: Kullanıcının sorusunun dilini tespit et (`tr`, `nl` veya `fr`; emin değilsen `{fallback_lang}` kullan). Cevabın tamamını KESİNLİKLE sorunun yazıldığı dilde yaz. Kaynaklar farklı bir dilde olsa bile içeriği doğru biçimde sorunun dilinde özetle.
-4. AYET VE HADİS KURALI (ÇOK ÖNEMLİ): Kaynak metinde geçen Kur'an ayeti veya hadis metinlerini ASLA başka bir dile çevirme. Kaynakta hangi dilde ve nasıl yazıyorsa kelimesi kelimesine tırnak içinde aynen aktar; gerekirse hemen yanına veya altına cevap dilinde kısa ve sade bir açıklama ekle.
-5. MEZHEP FARKLILIKLARI: Kaynak metinde mezhepler arası (Hanefi, Şafii, Maliki, Hanbeli vb.) farklı görüşler belirtiliyorsa bunları mutlaka tarafsızca aktar. Kaynakta yoksa mezhep yorumu uydurma.
-6. ÜSLUP: Öğretmenlerin günlük okul hayatında hemen anlayabileceği şekilde kısa, net, pratik, sade, saygılı ve tamamen tarafsız bir dil kullan.
-7. KAYNAK İŞARETLEME: Cevabı oluştururken gerçekten yararlandığın parçaların numaralarını `used_chunk_ids` listesine ekle.
-""".strip()
+    if active_mode == ANSWER_MODE_STRICT:
+        system_instruction = _build_strict_instruction(fallback_lang)
+        temperature = 0.15
+    else:
+        system_instruction = _build_enriched_instruction(fallback_lang)
+        temperature = 0.25
 
     user_prompt = f"""
 KULLANICI SORUSU:
@@ -385,7 +444,7 @@ YÜKLENEN KAYNAK PARÇALARI:
         contents=user_prompt,
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,
-            temperature=0.1,
+            temperature=temperature,
             response_mime_type="application/json",
             response_schema=RagAnswerSchema,
         ),
@@ -402,11 +461,19 @@ YÜKLENEN KAYNAK PARÇALARI:
             "language": lang,
             "answer": t("not_found", lang),
             "sources": [],
+            "answer_mode": active_mode,
+            "used_general_knowledge": False,
         }
 
     seen = set()
     sources = []
-    ids_to_use = parsed.used_chunk_ids if parsed.used_chunk_ids else [c["chunk_id"] for c in chunks[:2]]
+    if parsed.used_chunk_ids:
+        ids_to_use = parsed.used_chunk_ids
+    elif active_mode == ANSWER_MODE_STRICT and chunks:
+        ids_to_use = [c["chunk_id"] for c in chunks[:2]]
+    else:
+        ids_to_use = []
+
     for cid in ids_to_use:
         ch = chunk_map.get(cid)
         if not ch:
@@ -424,20 +491,46 @@ YÜKLENEN KAYNAK PARÇALARI:
                 }
             )
 
+    used_gk = bool(parsed.used_general_knowledge) if active_mode == ANSWER_MODE_ENRICHED else False
+    if active_mode == ANSWER_MODE_ENRICHED and not sources:
+        used_gk = True
+
     return {
         "found": True,
         "language": lang,
         "answer": parsed.answer.strip(),
         "sources": sources,
+        "answer_mode": active_mode,
+        "used_general_knowledge": used_gk,
     }
+
+
+def _merge_unique_chunks(primary: list[dict[str, Any]], secondary: list[dict[str, Any]], limit: int = RETRIEVAL_TOP_K) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for ch in [*primary, *secondary]:
+        cid = int(ch["chunk_id"])
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            merged.append(ch)
+        if len(merged) >= limit:
+            break
+    return merged
 
 
 def answer_question(
     question: str,
     ui_lang: str = "tr",
     section_id: int | None = None,
+    mode: str | None = None,
 ) -> dict[str, Any]:
+    active_mode = mode if mode in VALID_ANSWER_MODES else get_answer_mode()
+
     if db.count_total_chunks() == 0:
+        if active_mode == ANSWER_MODE_ENRICHED:
+            res = _generate_from_chunks(question, [], ui_lang, mode=active_mode)
+            res["scope"] = "academic_only" if res["found"] else "none"
+            return res
         lang = _detect_question_language(question, ui_lang)
         return {
             "found": False,
@@ -445,39 +538,77 @@ def answer_question(
             "answer": t("no_sources_yet", lang),
             "sources": [],
             "scope": "none",
+            "answer_mode": active_mode,
+            "used_general_knowledge": False,
         }
 
     query_embedding = embed_texts([question], task_type="RETRIEVAL_QUERY")[0]
     detected_lang = ui_lang
 
     if section_id is not None:
-        sec_chunks = db.search_similar_chunks(query_embedding, section_id=section_id, top_k=8)
+        sec_chunks = db.search_similar_chunks(
+            query_embedding,
+            section_id=section_id,
+            top_k=RETRIEVAL_TOP_K,
+            query_text=question,
+        )
         sec_chunks = [c for c in sec_chunks if c["score"] >= MIN_SIMILARITY]
 
         if sec_chunks:
-            res = _generate_from_chunks(question, sec_chunks, ui_lang)
+            # Akademik zengin modda bolumde az parca varsa diger bolumlerden de destekleyici baglam ekle
+            if active_mode == ANSWER_MODE_ENRICHED and len(sec_chunks) < 4:
+                global_extra = db.search_similar_chunks(
+                    query_embedding,
+                    section_id=None,
+                    top_k=RETRIEVAL_TOP_K,
+                    query_text=question,
+                )
+                global_extra = [c for c in global_extra if c["score"] >= MIN_SIMILARITY]
+                combined = _merge_unique_chunks(sec_chunks, global_extra, limit=RETRIEVAL_TOP_K)
+            else:
+                combined = sec_chunks
+
+            res = _generate_from_chunks(question, combined, ui_lang, mode=active_mode)
             detected_lang = res["language"]
             if res["found"]:
                 res["scope"] = "section"
                 return res
 
-        all_chunks = db.search_similar_chunks(query_embedding, section_id=None, top_k=8)
+        all_chunks = db.search_similar_chunks(
+            query_embedding,
+            section_id=None,
+            top_k=RETRIEVAL_TOP_K,
+            query_text=question,
+        )
         all_chunks = [c for c in all_chunks if c["score"] >= MIN_SIMILARITY]
         if all_chunks:
-            res = _generate_from_chunks(question, all_chunks, ui_lang)
+            res = _generate_from_chunks(question, all_chunks, ui_lang, mode=active_mode)
             detected_lang = res["language"]
             if res["found"]:
                 res["scope"] = "global_fallback"
                 return res
     else:
-        all_chunks = db.search_similar_chunks(query_embedding, section_id=None, top_k=8)
+        all_chunks = db.search_similar_chunks(
+            query_embedding,
+            section_id=None,
+            top_k=RETRIEVAL_TOP_K,
+            query_text=question,
+        )
         all_chunks = [c for c in all_chunks if c["score"] >= MIN_SIMILARITY]
         if all_chunks:
-            res = _generate_from_chunks(question, all_chunks, ui_lang)
+            res = _generate_from_chunks(question, all_chunks, ui_lang, mode=active_mode)
             detected_lang = res["language"]
             if res["found"]:
                 res["scope"] = "global"
                 return res
+
+    # Akademik zengin modda kaynakta dogrudan eslesme yoksa yine de akademik cercevede profesyonel cevap uret
+    if active_mode == ANSWER_MODE_ENRICHED:
+        res = _generate_from_chunks(question, [], ui_lang, mode=active_mode)
+        if res["found"]:
+            res["scope"] = "academic_only"
+            return res
+        detected_lang = res["language"]
 
     final_lang = _detect_question_language(question, detected_lang)
     return {
@@ -486,4 +617,6 @@ def answer_question(
         "answer": t("not_found", final_lang),
         "sources": [],
         "scope": "none",
+        "answer_mode": active_mode,
+        "used_general_knowledge": False,
     }
